@@ -1,0 +1,10 @@
+# Build outputs are distributed through GitHub Releases.
+/target/
+/dist/
+
+# Local settings, credentials and chat preferences.
+.env
+.env.*
+secrets.toml
+roles.json
+/config.toml

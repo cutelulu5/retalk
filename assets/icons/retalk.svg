@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>ReTalk</title>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#086f66"/>
+  <path fill="#fff" d="M43 29h29c0 16 13 29 29 29v14c0 11-9 20-20 20H60l-18 13c-2 1.5-5 0-5-2.5V91c-8-2.5-14-10-14-19V49c0-11 9-20 20-20Z"/>
+  <path fill="none" stroke="#086f66" stroke-width="8" stroke-linecap="round" d="M42 53h23M42 71h39"/>
+  <path fill="#adf4d6" d="M94 17c3 13 6 16 19 19-13 3-16 6-19 19-3-13-6-16-19-19 13-3 16-6 19-19Z"/>
+</svg>

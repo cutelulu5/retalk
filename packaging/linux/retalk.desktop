@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=ReTalk
+Name[zh_CN]=ReTalk 职场话术助手
+Comment=Draft and polish chat replies
+Comment[zh_CN]=在聊天输入框生成回复或润色草稿
+Exec=/usr/bin/retalk
+Icon=retalk
+Terminal=false
+Categories=Utility;
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Open API and Settings
+Name[zh_CN]=打开 API 与设置
+Exec=/usr/bin/retalk --settings

@@ -1,0 +1,28 @@
+[package]
+name = "retalk-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11"] }
+raw-window-handle = "0.6"
+retalk-core.workspace = true
+retalk-platform.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net"] }
+ttf-parser = "0.25"
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dirs.workspace = true
+tempfile.workspace = true
+x11rb = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+retalk-core = { workspace = true, features = ["test-transport"] }
+serde_json.workspace = true
+tempfile.workspace = true
