@@ -2,8 +2,10 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "Win\COM.nsh"
 
 !define NAME "ReTalk"
+!define LAUNCHER "$SMPROGRAMS\ReTalk.lnk"
 !define APPKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReTalk"
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 Name "${NAME} ${VERSION}"
@@ -46,6 +48,32 @@ VIAddVersionKey "LegalCopyright" "ReTalk contributors"
     ${EndIf}
 !macroend
 
+; A user may have replaced a shortcut, especially the old desktop icon.
+; Read the existing link without launching or resolving its target.
+!macro RemoveShortcut LINK TARGET ARGS
+    ${If} ${FileExists} "${LINK}"
+        !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+        ${If} $0 P<> 0
+            ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+            ${If} $1 P<> 0
+                ${IPersistFile::Load} $1 '("${LINK}",${STGM_READ}).r2'
+                ${IUnknown::Release} $1 ""
+                ${If} $2 = 0
+                    ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,0).r2'
+                    ${IShellLink::GetArguments} $0 '(.r4,${NSIS_MAX_STRLEN}).r5'
+                    ${If} $2 = 0
+                    ${AndIf} $3 == "${TARGET}"
+                    ${AndIf} $5 = 0
+                    ${AndIf} $4 == "${ARGS}"
+                        Delete "${LINK}"
+                    ${EndIf}
+                ${EndIf}
+            ${EndIf}
+            ${IUnknown::Release} $0 ""
+        ${EndIf}
+    ${EndIf}
+!macroend
+
 Function .onInit
     ${IfNot} ${RunningX64}
     ${OrIfNot} ${AtLeastWin10}
@@ -68,11 +96,16 @@ Section
     SetOutPath "$INSTDIR"
     File /r "${STAGE}\*"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
-    CreateDirectory "$SMPROGRAMS\ReTalk"
-    CreateShortCut "$SMPROGRAMS\ReTalk\ReTalk.lnk" "$INSTDIR\ReTalk.exe"
-    CreateShortCut "$SMPROGRAMS\ReTalk\ReTalk 设置.lnk" "$INSTDIR\ReTalk.exe" "--settings"
-    CreateShortCut "$SMPROGRAMS\ReTalk\ReTalk 自检.lnk" "$INSTDIR\check.cmd" "" "$INSTDIR\ReTalk.exe"
-    CreateShortCut "$DESKTOP\ReTalk.lnk" "$INSTDIR\ReTalk.exe"
+    CreateShortCut "${LAUNCHER}" "$INSTDIR\ReTalk.exe"
+    ; v0.2.0 also registered settings and diagnostics as separate apps.
+    ReadRegStr $0 HKCU "${APPKEY}" "InstallLocation"
+    ${If} $0 == "$INSTDIR"
+        !insertmacro RemoveShortcut "$SMPROGRAMS\ReTalk\ReTalk.lnk" "$INSTDIR\ReTalk.exe" ""
+        !insertmacro RemoveShortcut "$SMPROGRAMS\ReTalk\ReTalk 设置.lnk" "$INSTDIR\ReTalk.exe" "--settings"
+        !insertmacro RemoveShortcut "$SMPROGRAMS\ReTalk\ReTalk 自检.lnk" "$INSTDIR\check.cmd" ""
+        !insertmacro RemoveShortcut "$DESKTOP\ReTalk.lnk" "$INSTDIR\ReTalk.exe" ""
+        RMDir "$SMPROGRAMS\ReTalk"
+    ${EndIf}
     WriteRegStr HKCU "${APPKEY}" "DisplayName" "${NAME}"
     WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${APPKEY}" "Publisher" "ReTalk"
@@ -93,11 +126,7 @@ Section "Uninstall"
         DeleteRegValue HKCU "${RUNKEY}" "ReTalk"
     ${EndIf}
     DeleteRegKey HKCU "${APPKEY}"
-    Delete "$DESKTOP\ReTalk.lnk"
-    Delete "$SMPROGRAMS\ReTalk\ReTalk.lnk"
-    Delete "$SMPROGRAMS\ReTalk\ReTalk 设置.lnk"
-    Delete "$SMPROGRAMS\ReTalk\ReTalk 自检.lnk"
-    RMDir "$SMPROGRAMS\ReTalk"
+    !insertmacro RemoveShortcut "${LAUNCHER}" "$INSTDIR\ReTalk.exe" ""
     ; Generated from the exact files in the package. Never recurse into
     ; arbitrary subdirectories or touch settings, credentials or databases.
     !include "${UNINSTALL_FILES}"

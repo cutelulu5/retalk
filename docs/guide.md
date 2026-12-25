@@ -6,9 +6,9 @@
 
 安装版和免安装版包含同样的程序、ONNX Runtime 和中文 OCR 模型。两者使用同一个当前用户配置目录。**免安装版也会在用户目录保存设置**。安装包没有代码签名，请从可信来源取得。核对随包提供的 SHA-256 文件后再运行。
 
-1. 下载 `ReTalk-0.2.0-windows-x64-setup.exe` 和同名 `.sha256`。在该目录打开 PowerShell 执行下列命令。使用免安装版时把文件名改成 `ReTalk-0.2.0-windows-x64.zip`。
-2. 安装版双击安装，默认目录为 `%LOCALAPPDATA%\Programs\ReTalk`，仅为当前用户创建开始菜单和桌面快捷方式。免安装版请完整解压，保留两个 DLL、`ocr-models` 和其他文件，再双击 `ReTalk.exe`。
-3. 首次启动配置模型，保存后在任务栏通知区域常驻。左击图标打开设置，右击可退出。升级前先退出所有正在运行的 ReTalk 窗口。
+1. 下载 Windows x64 安装包和同名 `.sha256` 文件。在该目录打开 PowerShell，按实际文件名修改下方的 `$file` 并执行校验。免安装版的文件名为 `ReTalk-0.2.0-windows-x64.zip`。
+2. 安装版默认安装到 `%LOCALAPPDATA%\Programs\ReTalk`，只在当前用户的开始菜单创建一个「ReTalk」入口。升级时先右击任务栏通知区域的 ReTalk 图标并退出，再直接运行新版安装包。安装器会清理旧版创建的多余快捷方式，保留配置和联系人数据。免安装版请完整解压，保留两个 DLL、`ocr-models` 和其他文件，再双击 `ReTalk.exe`。
+3. 首次启动配置模型，保存后在任务栏通知区域常驻。再次打开「ReTalk」或左击托盘图标即可进入设置。
 
 ```powershell
 $file = 'ReTalk-0.2.0-windows-x64-setup.exe'
@@ -19,7 +19,7 @@ if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
 "SHA-256 校验通过"
 ```
 
-自检可从开始菜单打开「ReTalk 自检」，或在解压目录双击 `check.cmd`。若提示运行库加载失败，先检查是否完整解压，必要时安装 [Microsoft Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。聊天软件和 ReTalk 建议都以普通用户权限启动。
+需要自检时，按 **Win+R** 并运行 `%LOCALAPPDATA%\Programs\ReTalk\check.cmd`。免安装版可直接双击解压目录中的 `check.cmd`。若提示运行库加载失败，先检查是否完整解压，必要时安装 [Microsoft Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。聊天软件和 ReTalk 建议都以普通用户权限启动。
 
 勾选「登录时自动启动 ReTalk」并保存后，当前程序路径写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ReTalk` 值。移动免安装目录前请先关闭自启。安装版可在系统「已安装的应用」中卸载，移除程序、快捷方式和指向本安装目录的自启项。配置、凭据和联系人数据保留。免安装版退出后可移除解压目录。
 
