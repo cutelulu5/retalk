@@ -245,3 +245,58 @@ fn upgrades_only_the_old_default_pair_and_respects_explicit_limits() {
         assert_eq!(AppConfig::load_from(&path).unwrap(), config);
     }
 }
+
+#[test]
+fn named_identity_survives_rename_and_uses_current_style() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let mut config = AppConfig::default();
+    let role = RelationshipRole::Named("first".into());
+    config.default_role = role.clone();
+    config.identities.push(Identity {
+        id: "first".into(), name: "导师".into(), style: "简短".into(),
+    });
+    config.save_to(&path).unwrap();
+    let mut config = AppConfig::load_from(&path).unwrap();
+    config.identities[0].name = "项目导师".into();
+    config.identities[0].style = "先肯定，再建议".into();
+    assert_eq!(config.prompt_role(&role),
+        RelationshipRole::Custom("身份：项目导师\n回复风格：先肯定，再建议".into()));
+    config.identities.clear();
+    assert!(!config.has_role(&role));
+    assert_eq!(config.prompt_role(&role), RelationshipRole::Auto);
+}
+
+#[test]
+fn reply_style_defaults_and_overrides_round_trip() {
+    let mut config: AppConfig = toml::from_str(r#"
+        [styles]
+        general = "不说客套话"
+        omit_period = false
+        [styles.roles.Leader]
+        text = "直接说结论"
+        omit_period = true
+        [styles.roles.Client]
+        text = "礼貌"
+    "#).unwrap();
+    assert_eq!(config.styles.general, "不说客套话");
+    assert_eq!(config.styles.roles["Leader"].text, "直接说结论");
+    assert_eq!(config.styles.roles["Client"].text, "礼貌");
+    config.validate().unwrap();
+    let raw = toml::to_string(&config).unwrap();
+    assert!(!raw.contains("omit_period"));
+    assert_eq!(toml::from_str::<AppConfig>(&raw).unwrap(), config);
+    assert!(toml::from_str::<AppConfig>("[styles]\nomit_period='no'").is_err());
+    assert!(toml::from_str::<AppConfig>("[styles.roles.Leader]\nunknown=true").is_err());
+    config.styles.general = "长".repeat(2001);
+    assert!(matches!(config.validate(), Err(ConfigError::InvalidStyle)));
+}
+
+#[test]
+fn legacy_image_setting_is_ignored_and_not_written_back() {
+    let config: AppConfig = toml::from_str(
+        "[[providers]]\nid='local-ollama'\nsupports_vision=true"
+    ).unwrap();
+    config.validate().unwrap();
+    assert!(!toml::to_string(&config).unwrap().contains("supports_vision"));
+}

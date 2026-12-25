@@ -28,7 +28,7 @@ pub enum Next {
 pub fn show(
     coordinator: &Coordinator,
     position: ScreenPoint,
-    mut requests: watch::Receiver<()>,
+    mut requests: watch::Receiver<crate::DesktopRequest>,
 ) -> PlatformResult<Next> {
     let viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
@@ -36,7 +36,9 @@ pub fn show(
         .with_always_on_top()
         .with_taskbar(false)
         .with_active(false)
-        .with_resizable(false)
+        // Override-redirect windows have no WM resize handles.
+        .with_resizable(true)
+        .with_min_inner_size([420.0, 180.0])
         .with_window_type(egui::X11WindowType::Tooltip)
         .with_inner_size([OVERLAY_SIZE.0 as f32, OVERLAY_SIZE.1 as f32])
         .with_position([position.x as f32, position.y as f32]);
@@ -69,7 +71,7 @@ pub fn show(
                 }
             }
         });
-        Ok(Box::new(Overlay { coordinator, view, repaint, position, next: result }))
+        Ok(Box::new(Overlay { coordinator, view, repaint, position, sizing: Sizing::default(), next: result }))
     })).map_err(|err| format!("无法打开预览浮窗，{err}"))?;
     Ok(next)
 }
@@ -114,6 +116,7 @@ struct Overlay<'a> {
     view: watch::Receiver<Preview>,
     repaint: JoinHandle<()>,
     position: ScreenPoint,
+    sizing: Sizing,
     next: &'a mut Next,
 }
 
@@ -127,6 +130,9 @@ impl eframe::App for Overlay<'_> {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let state = self.view.borrow_and_update().clone();
         if !state.visible() || self.view.has_changed().is_err() {
+            // Windows processes Close on the next repaint. Hiding the
+            // native window first suppresses that repaint and stalls reuse.
+            #[cfg(not(windows))]
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -137,12 +143,11 @@ impl eframe::App for Overlay<'_> {
         }
         if self.position != state.position {
             self.position = state.position;
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
-                state.position.x as f32, state.position.y as f32,
-            )));
+            self.sizing = Sizing::default();
         }
         let mut role = state.role.clone();
-        let next = preview_card(ctx, &state, &mut role);
+        let (next, height, drag) = preview_card(ctx, &state, &mut role);
+        self.sizing.update(ctx, &state, height, drag);
         match next {
             Next::Accept => self.coordinator.accept(),
             Next::Regenerate => self.coordinator.regenerate(),
@@ -165,8 +170,142 @@ impl eframe::App for Overlay<'_> {
 const HEADER: f32 = 54.0;
 const FOOTER: f32 = 56.0;
 const INSET: f32 = 18.0;
+#[derive(Default)]
+struct Sizing {
+    last: Option<Rect>,
+    manual: Option<Rect>,
+    #[cfg(target_os = "linux")]
+    gesture: Option<ResizeGesture>,
+}
 
-fn preview_card(ctx: &egui::Context, state: &Preview, role: &mut RelationshipRole) -> Next {
+struct Drag {
+    edges: egui::Vec2,
+    pointer: egui::Pos2,
+}
+
+// X11 stops forwarding motion when the pointer leaves this non-activating
+// tooltip. Sample root coordinates only while a resize handle is held.
+#[cfg(target_os = "linux")]
+struct ResizeGesture {
+    conn: x11rb::rust_connection::RustConnection,
+    root: u32,
+    edges: egui::Vec2,
+    offset: egui::Vec2,
+}
+
+#[cfg(target_os = "linux")]
+impl ResizeGesture {
+    fn start(d: &Drag, rect: Rect) -> Option<Self> {
+        use x11rb::connection::Connection;
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen].root;
+        let edge = egui::pos2(
+            if d.edges.x > 0. { rect.width() } else { 0. },
+            if d.edges.y > 0. { rect.height() } else { 0. },
+        );
+        Some(Self { conn, root, edges: d.edges, offset: edge - d.pointer })
+    }
+
+    fn sample(&self, ctx: &egui::Context, rect: Rect) -> Option<Drag> {
+        use x11rb::protocol::xproto::{ConnectionExt, KeyButMask};
+        let pos = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        if !pos.mask.contains(KeyButMask::BUTTON1) { return None; }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        let absolute = vec2(pos.root_x as f32, pos.root_y as f32) / ctx.pixels_per_point();
+        let pointer = (absolute + self.offset - rect.min.to_vec2()).to_pos2();
+        Some(Drag { edges: self.edges, pointer })
+    }
+}
+
+impl Sizing {
+    fn update(&mut self, ctx: &egui::Context, state: &Preview, height: f32, drag: Option<Drag>) {
+        let anchor = egui::pos2(state.position.x as f32, state.position.y as f32);
+        let area = match state.work_area {
+            Some(a) => Rect::from_min_size(egui::pos2(a.x as f32, a.y as f32),
+                vec2(a.width as f32, a.height as f32)),
+            None => Rect::from_min_size(anchor, vec2(960.0, 800.0)),
+        };
+        #[cfg(target_os = "linux")]
+        let drag = if let Some(rect) = self.last {
+            if self.gesture.is_none() {
+                self.gesture = drag.as_ref().and_then(|d| ResizeGesture::start(d, rect));
+            }
+            if let Some(active) = &self.gesture {
+                let current = active.sample(ctx, rect);
+                if current.is_none() { self.gesture = None; }
+                current
+            } else { drag }
+        } else { drag };
+        let target = self.layout(anchor, area, height, drag);
+        if self.last.is_none_or(|r| r.size() != target.size()) {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(target.size()));
+        }
+        if self.last.is_none_or(|r| r.min != target.min) {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target.min));
+        }
+        self.last = Some(target);
+    }
+
+    fn layout(&mut self, anchor: egui::Pos2, area: Rect, height: f32, drag: Option<Drag>) -> Rect {
+        if let (Some(mut r), Some(d)) = (self.last, drag) {
+            let p = r.min + d.pointer.to_vec2();
+            if d.edges.x > 0.0 {
+                r.max.x = p.x.max(r.min.x + 420.0).min(area.right());
+            } else if d.edges.x < 0.0 {
+                r.min.x = p.x.min(r.max.x - 420.0).max(area.left());
+            }
+            if d.edges.y > 0.0 {
+                r.max.y = p.y.max(r.min.y + 180.0).min(area.bottom());
+            } else if d.edges.y < 0.0 {
+                r.min.y = p.y.min(r.max.y - 180.0).max(area.top());
+            }
+            self.manual = Some(r);
+        }
+        if let Some(r) = self.manual { return r; }
+
+        // Measure the same wrapped galley that was painted. Keep any extra
+        // width after reflow so a paragraph cannot alternate between sizes.
+        let base = vec2(OVERLAY_SIZE.0 as f32, OVERLAY_SIZE.1 as f32);
+        let width = if height > 8.0 * 26.0 { 640.0 } else { base.x };
+        let width = self.last.map_or(width, |r| width.max(r.width()));
+        let wanted = vec2(width, (HEADER + FOOTER + 10.0 + height).ceil());
+        let size = wanted.min(area.size() * 0.72).max(base).min(area.size().max(vec2(420.0, 180.0)));
+        let origin = anchor.min(area.max - size).max(area.min);
+        Rect::from_min_size(origin, size)
+    }
+}
+
+fn handles(ui: &mut Ui, card: Rect) -> Option<Drag> {
+    use egui::CursorIcon::{ResizeHorizontal, ResizeNwSe, ResizeVertical};
+    let mut drag = None;
+    for (index, (edges, center, size, cursor)) in [
+        (vec2(-1., 0.), card.left_center(), vec2(8., card.height()), ResizeHorizontal),
+        (vec2(1., 0.), card.right_center(), vec2(8., card.height()), ResizeHorizontal),
+        (vec2(0., -1.), card.center_top(), vec2(card.width(), 12.), ResizeVertical),
+        (vec2(0., 1.), card.center_bottom(), vec2(card.width(), 12.), ResizeVertical),
+        (vec2(-1., -1.), card.left_top() + vec2(9., 9.), vec2(18., 18.), ResizeNwSe),
+        (vec2(1., 1.), card.right_bottom() - vec2(9., 9.), vec2(18., 18.), ResizeNwSe),
+    ].into_iter().enumerate() {
+        let response = ui.interact(Rect::from_center_size(center, size), ui.id().with(("resize", index)),
+            Sense::drag()).on_hover_and_drag_cursor(cursor);
+        if response.dragged() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                drag = Some(Drag { edges, pointer });
+            }
+        }
+        if index == 5 {
+            let color = if response.hovered() || response.dragged() { ACCENT } else { MUTED };
+            for n in [11., 15.] {
+                let corner = card.right_bottom();
+                ui.painter().line_segment([corner - vec2(n, 7.), corner - vec2(7., n)], (1., color));
+            }
+        }
+    }
+    drag
+}
+
+
+fn preview_card(ctx: &egui::Context, state: &Preview, role: &mut RelationshipRole) -> (Next, f32, Option<Drag>) {
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
         ui.spacing_mut().interact_size.y = 28.0;
         let card = ui.max_rect();
@@ -179,10 +318,10 @@ fn preview_card(ctx: &egui::Context, state: &Preview, role: &mut RelationshipRol
         painter.hline(content.x_range(), painter.round_to_pixel_center(bottom.top()), (1.0, BORDER));
 
         let next = header(&mut ui.new_child(UiBuilder::new().max_rect(top)), state, role);
-        message(ui, body, state);
+        let height = message(ui, body, state);
         let row = UiBuilder::new().max_rect(bottom).layout(Layout::left_to_right(Align::Center));
         let action = shortcuts(&mut ui.new_child(row), state);
-        if action == Next::Wait { next } else { action }
+        (if action == Next::Wait { next } else { action }, height, handles(ui, card))
     }).inner
 }
 
@@ -195,9 +334,12 @@ fn header(ui: &mut Ui, state: &Preview, role: &mut RelationshipRole) -> Next {
         ui.label(RichText::new(label).font(medium(15.0)).color(INK));
         if !state.contact.is_empty() {
             let (dot, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 1.5, rgb(0x9CADB0));
+            let active = state.profile_active;
+            ui.painter().circle_filled(dot.center(), if active { 2.5 } else { 1.5 },
+                if active { ACCENT } else { rgb(0x9CADB0) });
             let name = state.contact.replace(['\r', '\n'], " ");
-            ui.add(egui::Label::new(RichText::new(name).size(14.0).color(MUTED)).truncate());
+            let response = ui.add(egui::Label::new(RichText::new(name).size(14.0).color(MUTED)).truncate());
+            if !state.profile_status.is_empty() { response.on_hover_text(&state.profile_status); }
         }
     }, |ui| {
         let (rect, button) = ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
@@ -207,19 +349,23 @@ fn header(ui: &mut Ui, state: &Preview, role: &mut RelationshipRole) -> Next {
             ui.painter().circle_filled(rect.center() + vec2(offset, 0.0), 1.65, color);
         }
         egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END)
-            .gap(4.0).width(116.0).show(|ui| {
+            .gap(4.0).width(if state.profile_status.is_empty() { 116.0 } else { 156.0 }).show(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if !state.profile_status.is_empty() {
+                    ui.label(RichText::new(&state.profile_status).size(12.5).color(MUTED));
+                    ui.separator();
+                }
                 if ui.button("设置").clicked() { next = Next::Settings; }
                 if ui.button("退出 ReTalk").clicked() { next = Next::Quit; }
             });
         if !failed || state.can_retry {
-            role_picker(ui, role);
+            role_picker(ui, role, &state.identities);
         }
     });
     next
 }
 
-fn message(ui: &mut Ui, rect: Rect, state: &Preview) {
+fn message(ui: &mut Ui, rect: Rect, state: &Preview) -> f32 {
     let scroll = rect.with_max_x(rect.right() + 12.0);
     let loading = state.text.is_empty();
     let mut body = ui.new_child(UiBuilder::new().max_rect(scroll));
@@ -241,7 +387,7 @@ fn message(ui: &mut Ui, rect: Rect, state: &Preview) {
                 let text = RichText::new(&state.text).color(color).size(17.0).line_height(Some(26.0));
                 ui.add(egui::Label::new(text).wrap());
             }
-        });
+        }).content_size.y
 }
 
 /// Keyboard hints and mouse actions share a hit target and the same driver.

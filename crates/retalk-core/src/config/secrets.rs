@@ -3,9 +3,10 @@ use std::{
     collections::BTreeMap,
     fmt, fs, io,
     path::Path,
-    process::{Output, Stdio},
-    time::Duration,
 };
+#[cfg(not(windows))]
+use std::{process::{Output, Stdio}, time::Duration};
+#[cfg(not(windows))]
 use tokio::{process::Command, time::timeout};
 use zeroize::Zeroizing;
 
@@ -133,6 +134,34 @@ impl ProviderConfig {
     }
 }
 
+#[cfg(windows)]
+fn vault_entry(account: &str) -> Result<keyring::Entry, ConfigError> {
+    validate_account(account)?;
+    keyring::Entry::new_with_target(&format!("ReTalk/{account}"), "retalk", account)
+        .map_err(|_| ConfigError::KeyringUnavailable)
+}
+
+#[cfg(windows)]
+pub async fn store_windows_secret(account: &str, key: &str) -> Result<(), ConfigError> {
+    let entry = vault_entry(account)?;
+    if !valid_key(key) {
+        return Err(ConfigError::KeyringUnavailable);
+    }
+    let value = Zeroizing::new(key.to_owned());
+    tokio::task::spawn_blocking(move || entry.set_password(&value))
+        .await.map_err(|_| ConfigError::KeyringUnavailable)?
+        .map_err(|_| ConfigError::KeyringUnavailable)
+}
+
+#[cfg(windows)]
+async fn read_keyring(account: &str) -> Result<String, ConfigError> {
+    let entry = vault_entry(account)?;
+    tokio::task::spawn_blocking(move || entry.get_password())
+        .await.map_err(|_| ConfigError::KeyringUnavailable)?
+        .map_err(|_| ConfigError::KeyringUnavailable)
+}
+
+#[cfg(not(windows))]
 async fn read_keyring(account: &str) -> Result<String, ConfigError> {
     // libsecret uses the same "service" and "username" attributes as the
     // Secret Service keyring backend. Fall back only if the command is absent.
@@ -149,8 +178,6 @@ async fn read_keyring(account: &str) -> Result<String, ConfigError> {
     // cannot accidentally be used. No shell, key in argv or captured stderr.
     let backend = if cfg!(target_os = "linux") {
         "keyring.backends.SecretService.Keyring"
-    } else if cfg!(target_os = "windows") {
-        "keyring.backends.Windows.WinVaultKeyring"
     } else {
         return Err(ConfigError::KeyringUnavailable);
     };
@@ -159,6 +186,7 @@ async fn read_keyring(account: &str) -> Result<String, ConfigError> {
     decode(run(&mut command).await)
 }
 
+#[cfg(not(windows))]
 async fn run(command: &mut Command) -> io::Result<Output> {
     command.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     timeout(Duration::from_secs(10), command.output())
@@ -166,6 +194,7 @@ async fn run(command: &mut Command) -> io::Result<Output> {
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
+#[cfg(not(windows))]
 fn decode(result: io::Result<Output>) -> Result<String, ConfigError> {
     let output = result.map_err(|_| ConfigError::KeyringUnavailable)?;
     let bytes = Zeroizing::new(output.stdout);

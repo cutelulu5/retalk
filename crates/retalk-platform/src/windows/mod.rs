@@ -1,7 +1,9 @@
 //! Win32 desktop backend. Windows and GDI use physical pixels within a
 //! per-monitor-aware thread scope. Public rectangles stay in logical pixels.
+mod accessibility;
 mod capture;
 mod clipboard;
+mod editor;
 mod events;
 mod input;
 
@@ -9,6 +11,7 @@ use crate::{
     input::Edit, ActiveWindowInfo, HotkeySpec, InputSnapshot, PlatformBackend, PlatformEvent, PlatformResult, RgbaImage,
     ScreenPoint, ScreenRect,
 };
+use editor::Editor;
 use ::windows::{
     core::PWSTR,
     Win32::{
@@ -74,9 +77,26 @@ fn foreground() -> PlatformResult<HWND> {
 fn check_window(win: &ActiveWindowInfo) -> PlatformResult<HWND> {
     let hwnd = foreground()?;
     if hwnd.0 as usize as u64 != win.id {
-        return Err("foreground Win32 window changed".into());
+        return Err("当前窗口已切换，请重新触发".into());
     }
     Ok(hwnd)
+}
+
+fn gui_thread(hwnd: HWND) -> PlatformResult<GUITHREADINFO> {
+    let mut pid = 0;
+    // SAFETY: pid is valid output storage. Never send editor messages into
+    // this process, where Windows would not marshal the data across processes.
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread_id == 0 || pid == std::process::id() {
+        return Err("请先将光标放在聊天输入框".into());
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The struct is initialized and sized according to the Win32 ABI.
+    unsafe { GetGUIThreadInfo(thread_id, &mut info)? };
+    Ok(info)
 }
 
 fn scale(hwnd: HWND) -> f64 {
@@ -175,17 +195,7 @@ impl PlatformBackend for WindowsBackend {
     fn query_native_caret(&self, win: &ActiveWindowInfo) -> Option<ScreenRect> {
         let _dpi = DpiScope::enter();
         let hwnd = check_window(win).ok()?;
-        // SAFETY: No process-id pointer is requested.
-        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, None) };
-        if thread_id == 0 {
-            return None;
-        }
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: info is initialized and sized according to the Win32 ABI.
-        unsafe { GetGUIThreadInfo(thread_id, &mut info) }.ok()?;
+        let info = gui_thread(hwnd).ok()?;
         if info.hwndCaret.0.is_null() || info.rcCaret.bottom <= info.rcCaret.top {
             return None;
         }
@@ -235,8 +245,29 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn probe_input_draft(&self, win: &ActiveWindowInfo) -> PlatformResult<InputSnapshot> {
-        let text = self.edit(win, Edit::Probe)?.unwrap_or_default();
-        Ok(InputSnapshot { text, ..Default::default() })
+        let _dpi = DpiScope::enter();
+        let editor = Editor::focused(win)?;
+        let details = editor.details(win.scale_factor, true)?;
+        let editor_id = Some(editor.id(&details));
+        let text = if editor.native() {
+            editor.read()?
+        } else if let Some(value) = details.text {
+            value
+        } else {
+            let selection = editor.selection();
+            let result = self.edit(win, editor, Edit::Probe);
+            if let Some(range) = selection {
+                editor.restore_selection(win, range)?;
+            }
+            result?.unwrap_or_default()
+        };
+        editor.check(win)?;
+        Ok(InputSnapshot {
+            text,
+            editor_id,
+            bounds: details.bounds.or_else(|| editor.bounds(win.scale_factor)),
+            caret: self.query_native_caret(win),
+        })
     }
 
     fn apply_reply_text(
@@ -245,6 +276,22 @@ impl PlatformBackend for WindowsBackend {
         text: &str,
         original: Option<&str>,
     ) -> PlatformResult<()> {
-        self.edit(win, Edit::Paste { text, original }).map(|_| ())
+        self.apply_reply_in_editor(win, None, text, original)
+    }
+
+    fn apply_reply_in_editor(
+        &self, win: &ActiveWindowInfo, editor_id: Option<&str>, text: &str, original: Option<&str>,
+    ) -> PlatformResult<()> {
+        let _dpi = DpiScope::enter();
+        let editor = Editor::focused(win)?;
+        let details = editor.details(win.scale_factor, false)?;
+        if editor_id.is_some_and(|id| id != editor.id(&details)) {
+            return Err("输入框已切换，请重新触发".into());
+        }
+        if editor.native() {
+            editor.apply(win, text, original)
+        } else {
+            self.edit(win, editor, Edit::Paste { text, original }).map(|_| ())
+        }
     }
 }

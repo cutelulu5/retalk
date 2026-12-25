@@ -1,5 +1,8 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "settings/windows_startup.rs")]
 mod autostart;
+mod contacts;
+mod styles;
 #[cfg(test)]
 mod tests;
 
@@ -11,7 +14,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 use retalk_app::preferences::Form;
-use retalk_core::config::AppConfig;
+use retalk_core::{config::AppConfig, llm::{Thinking, ThinkingApi}};
 use retalk_platform::PlatformResult;
 use std::sync::mpsc;
 use tokio::{sync::watch, task::JoinHandle};
@@ -54,6 +57,7 @@ const PRESETS: [Preset; 5] = [
 ];
 
 const ACTION_HEIGHT: f32 = 36.0;
+const DEFAULT_SIZE: [f32; 2] = [660.0, 680.0];
 const STATUS_HEIGHT: f32 = 18.0;
 const MARGIN: i8 = 26;
 const LABEL: Color32 = rgb(0x45585C);
@@ -120,6 +124,8 @@ fn toggle(ui: &mut Ui, checked: &mut bool, label: &str) {
 enum Page {
     #[default]
     Model,
+    Styles,
+    Contacts,
     General,
 }
 
@@ -133,11 +139,13 @@ pub enum Notice {
 pub fn show(
     config: AppConfig,
     notice: Option<Notice>,
-    requests: &mut watch::Receiver<()>,
+    requests: &mut watch::Receiver<crate::DesktopRequest>,
 ) -> PlatformResult<Option<AppConfig>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 608.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../../assets/icons/retalk.png"))
+                .expect("embedded ReTalk icon"))
+            .with_inner_size(DEFAULT_SIZE)
             .with_min_inner_size([490.0, 420.0]),
         renderer: eframe::Renderer::Glow,
         centered: true,
@@ -155,8 +163,10 @@ pub fn show(
         Ok(Box::new(Settings {
             page: Page::Model,
             form: Form::new(config),
+            contacts: contacts::Panel::default(),
+            styles: styles::Panel::default(),
             show_key: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             autostart: autostart::Autostart::load(),
             models: Vec::new(),
             status: notice.map(|notice| match notice {
@@ -176,21 +186,26 @@ pub fn show(
     Ok(saved)
 }
 
-async fn focus_on_relaunch(ctx: egui::Context, mut requests: watch::Receiver<()>) {
+async fn focus_on_relaunch(ctx: egui::Context, mut requests: watch::Receiver<crate::DesktopRequest>) {
     while requests.changed().await.is_ok() {
+        if *requests.borrow_and_update() == crate::DesktopRequest::Quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation { Test, Models, Save }
+enum Operation { Test, Models, Probe, Save }
 
 enum Outcome {
     Connected,
     Models(Vec<String>),
+    Probed(Option<ThinkingApi>),
     Saved(AppConfig),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     AutostartFailed(AppConfig, std::io::Error),
 }
 
@@ -209,8 +224,10 @@ impl Drop for Pending {
 struct Settings<'a> {
     page: Page,
     form: Form,
+    contacts: contacts::Panel,
+    styles: styles::Panel,
     show_key: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     autostart: std::io::Result<autostart::Autostart>,
     models: Vec<String>,
     status: Option<(Color32, String)>,
@@ -221,31 +238,51 @@ struct Settings<'a> {
 impl Settings<'_> {
     fn connection_changed(&mut self) {
         self.models.clear();
+        self.form.provider_mut().thinking = None;
         self.status = None;
+    }
+
+    // Never carry a saved key or gateway header to a different server,
+    // including a change of scheme or port. Editing only a path is safe.
+    fn clear_credentials_if_needed(&mut self, ctx: &egui::Context, previous: &str, local_preset: bool) {
+        use retalk_core::llm::normalize_base_url;
+        let provider = self.form.provider_mut();
+        let same_origin = normalize_base_url(previous).is_ok_and(|old|
+            normalize_base_url(&provider.base_url).is_ok_and(|new| new.origin() == old.origin()));
+        if local_preset || !same_origin {
+            provider.api_key_ref.clear();
+            provider.custom_headers.clear();
+            self.form.key.zeroize();
+            self.show_key = false;
+            // Undo must not restore the previous service's credentials.
+            TextEdit::store_state(ctx, egui::Id::new("api-key"), Default::default());
+        }
     }
 
     fn apply_preset(&mut self, ctx: &egui::Context, preset: Preset) {
         let provider = self.form.provider_mut();
+        let previous = std::mem::replace(&mut provider.base_url, preset.base_url.into());
         provider.name = preset.name.into();
-        provider.base_url = preset.base_url.into();
         provider.model = preset.model.into();
-        if preset == OLLAMA {
-            provider.api_key_ref.clear();
-            self.form.key.zeroize();
-            // Ctrl+Z must not restore the cloud key in the local profile.
-            TextEdit::store_state(ctx, egui::Id::new("api-key"), Default::default());
-        }
+        self.clear_credentials_if_needed(ctx, &previous, preset == OLLAMA);
         self.show_key = false;
         self.connection_changed();
     }
 
     fn start(&mut self, ctx: &egui::Context, op: Operation) {
         if self.busy.is_some() { return; }
+        if op == Operation::Save {
+            if let Err(message) = self.styles.finish(&mut self.form.config) {
+                self.page = Page::Styles;
+                self.status = Some((ERROR, message.into()));
+                return;
+            }
+        }
         self.status = None;
         self.show_key = false;
         let (tx, result) = mpsc::channel();
         let form = self.form.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let autostart = self.autostart.as_ref().ok().cloned();
         let ctx = ctx.clone();
         let task = tokio::spawn(async move {
@@ -256,9 +293,15 @@ impl Settings<'_> {
                         Outcome::Connected
                     }
                     Operation::Models => Outcome::Models(form.client().await?.list_models().await?),
+                    Operation::Probe => {
+                        let client = form.client().await?;
+                        let api = tokio::time::timeout(std::time::Duration::from_secs(90), client.probe_thinking())
+                            .await.map_err(|_| "检测超时，请检查模型服务后重试")??;
+                        Outcome::Probed(api)
+                    }
                     Operation::Save => {
                         let config = form.save().await?;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         if let Some(startup) = autostart {
                             if let Err(error) = startup.save() {
                                 return Ok(Outcome::AutostartFailed(config, error));
@@ -281,8 +324,21 @@ impl Settings<'_> {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err("操作中断，请重试".into()),
         };
+        if pending.op == Operation::Probe && result.is_err() {
+            self.form.provider_mut().thinking = None;
+        }
         self.busy = None;
         self.status = match result {
+            Ok(Outcome::Probed(api)) => {
+                let choice = &mut self.form.provider_mut().thinking;
+                let enabled = choice.is_some_and(|verified| verified.enabled);
+                *choice = api.map(|api| Thinking { api, enabled });
+                if api.is_some() {
+                    Some((ACCENT, "检测通过，可以设置深度思考。保存配置后生效。".into()))
+                } else {
+                    Some((MUTED, "未验证到可用的思考开关，将使用默认设置。".into()))
+                }
+            }
             Ok(Outcome::Connected) => Some((ACCENT, "连接成功".into())),
             Ok(Outcome::Models(models)) => {
                 self.models = models;
@@ -297,7 +353,7 @@ impl Settings<'_> {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 None
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Ok(Outcome::AutostartFailed(config, error)) => {
                 *self.saved = Some(config);
                 Some((ERROR, format!("配置已保存，登录自启更新失败，请重试（{error}）")))
@@ -307,19 +363,30 @@ impl Settings<'_> {
     }
 
     fn navigation(&mut self, ui: &mut Ui) {
+        let narrow = ui.available_width() < 484.0;
+        let tab_width = if narrow { 80.0 } else { 86.0 };
         egui::containers::Sides::new().height(40.0).show(ui, |ui| {
             brand(ui, 34.0);
-            ui.label(RichText::new("ReTalk").font(medium(22.0)).color(INK));
+            if !narrow {
+                ui.label(RichText::new("ReTalk").font(medium(22.0)).color(INK));
+            }
         }, |ui| {
             egui::Frame::new().fill(CANVAS).inner_margin(4).corner_radius(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (page, title) in [(Page::General, "通用设置"), (Page::Model, "模型服务")] {
+                ui.spacing_mut().interact_size.y = 32.0;
+                for (page, title) in [
+                    (Page::General, "通用设置"), (Page::Contacts, "联系人"),
+                    (Page::Styles, "回复偏好"), (Page::Model, "模型服务"),
+                ] {
                     let active = self.page == page;
                     let color = if active { ACCENT } else { MUTED };
                     let fill = if active { Color32::WHITE } else { Color32::TRANSPARENT };
                     let label = RichText::new(title).font(medium(14.0)).color(color);
                     let button = Button::new(label).fill(fill).stroke(Stroke::NONE).corner_radius(9);
-                    if ui.add_sized([92.0, 32.0], button).clicked() {
+                    if ui.add_sized([tab_width, 32.0], button).clicked() {
+                        if self.page != page && self.status.as_ref().is_some_and(|s| s.0 == ACCENT) {
+                            self.status = None;
+                        }
                         self.page = page;
                         self.show_key = false;
                     }
@@ -353,8 +420,12 @@ impl Settings<'_> {
             ui.add(single_line(&mut self.form.provider_mut().name));
         });
         field(ui, "服务地址", |ui| {
-            changed |= ui.add(single_line(&mut self.form.provider_mut().base_url)
-                .hint_text("https://api.example.com/v1")).changed();
+            let previous = self.form.provider_mut().base_url.clone();
+            if ui.add(single_line(&mut self.form.provider_mut().base_url)
+                .hint_text(RichText::new("https://api.example.com/v1").color(MUTED))).changed() {
+                self.clear_credentials_if_needed(ui.ctx(), &previous, false);
+                changed = true;
+            }
         });
         field(ui, "API Key", |ui| {
             let local = self.form.provider_mut().base_url.trim_end_matches('/') == OLLAMA.base_url;
@@ -371,13 +442,14 @@ impl Settings<'_> {
                     self.show_key = !self.show_key;
                 }
             });
-            note(ui, "密钥优先存入系统凭据库，不可用时保存在本机私有文件。");
+            note(ui, "优先使用系统凭据库，不可用时将密钥明文保存在本机私有文件。");
         });
         if changed {
             self.connection_changed();
         }
 
         let p = self.form.provider_mut();
+        let old_model = p.model.clone();
         field(ui, "模型名称", |ui| {
             ui.horizontal(|ui| {
                 let width = ui.available_width();
@@ -402,6 +474,10 @@ impl Settings<'_> {
                 }
             });
         });
+        if p.model != old_model {
+            p.thinking = None;
+            self.status = None;
+        }
         section(ui, "生成偏好");
         field(ui, "输出上限", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -435,6 +511,30 @@ impl Settings<'_> {
                     .handle_shape(egui::style::HandleShape::Circle));
             }, |ui| toggle(ui, &mut p.stream, "流式输出"));
         });
+        field(ui, "输入上限", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([110.0, FIELD_HEIGHT], egui::DragValue::new(&mut self.form.config.input_chars)
+                    .range(0..=u32::MAX as usize).speed(100).suffix(" 字"));
+                note(ui, "草稿和可见对话合计，0 表示不限。");
+            });
+        });
+        let mut probe = false;
+        field(ui, "深度思考", |ui| {
+            let choice = &mut self.form.provider_mut().thinking;
+            ui.horizontal(|ui| {
+                let mut disabled = false;
+                let verified = choice.is_some();
+                let enabled = choice.as_mut().map_or(&mut disabled, |choice| &mut choice.enabled);
+                ui.add_enabled_ui(verified, |ui| {
+                    toggle(ui, enabled, if verified { "启用" } else { "未验证" });
+                });
+                probe = ui.button(if verified { "重新检测" } else { "检测支持" }).clicked();
+            });
+            note(ui, "检测只发送固定算术题，最多请求 6 次，可能消耗少量额度。");
+        });
+        if probe {
+            self.start(ui.ctx(), Operation::Probe);
+        }
     }
 
     fn general_fields(&mut self, ui: &mut Ui) {
@@ -443,9 +543,11 @@ impl Settings<'_> {
             ui.add(single_line(&mut self.form.config.hotkeys.trigger).hint_text("Alt+R"));
             note(ui, "在聊天输入框触发，空框预测回复，有文字时润色草稿。");
         });
+        let identities: Vec<_> = self.form.config.identities.iter()
+            .map(|item| (item.id.clone(), item.name.clone())).collect();
         field(ui, "默认角色", |ui| {
             ui.horizontal(|ui| {
-                role_picker(ui, &mut self.form.config.default_role);
+                role_picker(ui, &mut self.form.config.default_role, &identities);
                 note(ui, "可在预览时为每位联系人单独选择。");
             });
         });
@@ -466,7 +568,7 @@ impl Settings<'_> {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 toggle(ui, &mut self.form.config.privacy.pii_masking, "敏感信息脱敏");
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 match &mut self.autostart {
                     Ok(startup) => toggle(ui, &mut startup.enabled, "登录时自动启动 ReTalk"),
                     Err(error) => { ui.colored_label(ERROR, format!("无法读取登录自启设置（{error}）")); }
@@ -491,10 +593,12 @@ impl Settings<'_> {
                 ui.colored_label(MUTED, match pending.op {
                     Operation::Test => "正在测试连接…",
                     Operation::Models => "正在拉取模型…",
+                    Operation::Probe => "正在对比开启和关闭思考时的响应…",
                     Operation::Save => "正在保存…",
                 });
             } else if let Some((color, message)) = &self.status {
-                ui.add(egui::Label::new(RichText::new(message).size(13.5).color(*color)).truncate());
+                ui.add(egui::Label::new(RichText::new(message).size(13.5).color(*color)).truncate())
+                    .on_hover_text(message);
             }
         });
     }
@@ -538,7 +642,7 @@ impl eframe::App for Settings<'_> {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         let actions = egui::Frame::new().fill(Color32::WHITE)
-            .inner_margin(Margin::symmetric(MARGIN, 14));
+            .inner_margin(Margin::symmetric(MARGIN, 12));
         // Size the panel before painting, including the very first frame of
         // a progress or error message. Buttons stay pinned to the bottom.
         let feedback = self.busy.is_some() || self.status.is_some();
@@ -551,14 +655,19 @@ impl eframe::App for Settings<'_> {
             self.actions(ui);
         });
         egui::TopBottomPanel::top("navigation").show_separator_line(false).frame(
-            egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(MARGIN, 14))
+            egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(MARGIN, 12))
         ).show(ctx, |ui| self.navigation(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE)).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt(self.page).auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(Margin::symmetric(MARGIN, 10)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
+                egui::Frame::new().inner_margin(Margin::symmetric(MARGIN, 6)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = match self.page {
+                        Page::Model | Page::Contacts => 8.0,
+                        _ => 12.0,
+                    };
                     ui.add_enabled_ui(self.busy.is_none(), |ui| match self.page {
                         Page::Model => self.provider_fields(ui),
+                        Page::Styles => self.styles.show(ui, &mut self.form.config),
+                        Page::Contacts => self.contacts.show(ui, &mut self.form.config.profiles),
                         Page::General => self.general_fields(ui),
                     });
                 });

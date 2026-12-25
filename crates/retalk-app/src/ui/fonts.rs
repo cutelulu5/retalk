@@ -19,7 +19,9 @@ pub fn install(ctx: &Context) {
     if let Some(font) = MEDIUM.get_or_init(|| {
         #[cfg(target_os = "linux")]
         { read_font(Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"), 2).map(Arc::new) }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        { read_font(&font_dir().join("msyhbd.ttc"), 0).map(Arc::new) }
+        #[cfg(not(any(target_os = "linux", windows)))]
         { None }
     }) {
         fonts.font_data.insert("retalk-medium".into(), font.clone());
@@ -39,6 +41,11 @@ fn read_font(path: &Path, index: u32) -> Option<FontData> {
     let mut font = FontData::from_owned(data);
     font.index = index;
     Some(font)
+}
+
+#[cfg(windows)]
+fn font_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts")
 }
 
 fn find() -> Option<FontData> {
@@ -65,13 +72,14 @@ fn find() -> Option<FontData> {
         let text = String::from_utf8(output.stdout).ok()?;
         let mut lines = text.lines();
         let path = PathBuf::from(lines.next()?);
-        return read_font(&path, lines.next()?.parse().ok()?);
+        read_font(&path, lines.next()?.parse().ok()?)
     }
     #[cfg(windows)]
     {
-        let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
-        return ["msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc"]
-            .iter().find_map(|name| read_font(&dir.join(name), 0));
+        let dir = font_dir();
+        [("msyh.ttc", 0), ("msyh.ttf", 0), ("NotoSansCJK-Regular.ttc", 2),
+         ("NotoSansCJKsc-Regular.otf", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)]
+            .iter().find_map(|(name, face)| read_font(&dir.join(name), *face))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     None

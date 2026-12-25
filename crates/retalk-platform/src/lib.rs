@@ -110,6 +110,28 @@ pub trait PlatformBackend: Send + Sync {
         text: &str,
         original: Option<&str>,
     ) -> PlatformResult<()>;
+
+    /// A user can move between editors inside a single chat window. Check
+    /// the native identity when available. Backends with a native write API
+    /// can target the same editor directly without probing it twice.
+    fn apply_reply_in_editor(
+        &self,
+        win: &ActiveWindowInfo,
+        editor_id: Option<&str>,
+        text: &str,
+        original: Option<&str>,
+    ) -> PlatformResult<()> {
+        if let Some(id) = editor_id {
+            let current = self.probe_input_draft(win)?;
+            if current.editor_id.as_deref() != Some(id) {
+                return Err("输入框已切换，请重新触发".into());
+            }
+            if original.is_some_and(|draft| draft != current.text) {
+                return Err("草稿已修改，请重新触发".into());
+            }
+        }
+        self.apply_reply_text(win, text, original)
+    }
 }
 
 /// Connect to the native desktop. Tests can construct [MockPlatformBackend] directly.

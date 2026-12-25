@@ -1,5 +1,5 @@
 use super::{
-    check_window,
+    Editor,
     clipboard::{sequence, Clipboard, Snapshot},
     events::down,
     WindowsBackend,
@@ -35,7 +35,7 @@ fn wait_for_release() -> PlatformResult<()> {
     let deadline = Instant::now() + Duration::from_millis(700);
     while [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(down) {
         if Instant::now() >= deadline {
-            return Err("keyboard modifiers still in use".into());
+            return Err("请先松开快捷键，再重新触发".into());
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -43,7 +43,7 @@ fn wait_for_release() -> PlatformResult<()> {
 }
 
 /// Keep the modifiers and navigation keystrokes together in one batch.
-fn send(win: &ActiveWindowInfo, chords: &[Chord]) -> PlatformResult<()> {
+fn send(win: &ActiveWindowInfo, editor: Editor, chords: &[Chord]) -> PlatformResult<()> {
     let mut batch = Vec::with_capacity(4 * chords.len());
     let mut keys = Vec::with_capacity(4 * chords.len());
     for chord in chords {
@@ -65,7 +65,7 @@ fn send(win: &ActiveWindowInfo, chords: &[Chord]) -> PlatformResult<()> {
     for &(vk, up) in &keys {
         batch.push(key(vk, up));
     }
-    check_window(win)?;
+    editor.check(win)?;
     // SAFETY: All INPUT union tags identify initialized KEYBDINPUT values.
     // SendInput borrows the contiguous slice only for this call.
     let count = unsafe { SendInput(&batch, size_of::<INPUT>() as i32) } as usize;
@@ -79,7 +79,7 @@ fn send(win: &ActiveWindowInfo, chords: &[Chord]) -> PlatformResult<()> {
             // SAFETY: This one-entry slice is initialized exactly like batch.
             unsafe { SendInput(&[key(vk, true)], size_of::<INPUT>() as i32) };
         }
-        return Err("SendInput rejected keyboard input".into());
+        return Err("输入框拒绝按键，请确认应用权限一致".into());
     }
     Ok(())
 }
@@ -92,13 +92,13 @@ impl WindowsBackend {
         Ok(())
     }
 
-    pub(super) fn edit(&self, win: &ActiveWindowInfo, edit: Edit<'_>) -> PlatformResult<Option<String>> {
+    pub(super) fn edit(&self, win: &ActiveWindowInfo, editor: Editor, edit: Edit<'_>) -> PlatformResult<Option<String>> {
         let _guard = self.editing.lock().map_err(|_| "Win32 input lock poisoned")?;
-        check_window(win)?;
+        editor.check(win)?;
         wait_for_release()?;
         let clipboard = Clipboard::new()?;
         self.suspend_trigger(true)?;
-        let result = transaction(win, edit, &clipboard);
+        let result = transaction(win, editor, edit, &clipboard);
         let resumed = self.suspend_trigger(false);
         let draft = result?;
         resumed?;
@@ -107,32 +107,33 @@ impl WindowsBackend {
 }
 
 fn transaction(
-    win: &ActiveWindowInfo, edit: Edit<'_>, clipboard: &Clipboard,
+    win: &ActiveWindowInfo, editor: Editor, edit: Edit<'_>, clipboard: &Clipboard,
 ) -> PlatformResult<Option<String>> {
     let open = clipboard.open()?;
     let backup = open.snapshot()?;
-    let mut keys = WinKeys { win, clipboard, backup, expected: sequence(), changed: false };
+    let mut keys = WinKeys { win, editor, clipboard, backup, expected: sequence(), changed: false, pasted: false };
     drop(open);
     let result = input::run(edit, &mut keys);
     if keys.changed {
-        let restored = clipboard.restore(keys.backup, keys.expected);
-        restored?;
+        clipboard.restore(keys.backup, keys.expected, keys.pasted)?;
     }
     result
 }
 
 struct WinKeys<'a> {
     win: &'a ActiveWindowInfo,
+    editor: Editor,
     clipboard: &'a Clipboard,
     backup: Snapshot,
     expected: u32,
     changed: bool,
+    pasted: bool,
 }
 
 impl Keyboard for WinKeys<'_> {
     fn send(&self, keys: &[Chord]) -> PlatformResult<()> {
         wait_for_release()?;
-        send(self.win, keys)
+        send(self.win, self.editor, keys)
     }
 
     fn copy(&mut self, keys: &[Chord]) -> PlatformResult<Option<String>> {
@@ -150,24 +151,30 @@ impl Keyboard for WinKeys<'_> {
         self.changed = true;
         let text = open.text();
         self.expected = sequence();
-        check_window(self.win)?;
+        self.editor.check(self.win)?;
         text
     }
 
     fn paste(&mut self, text: &str) -> PlatformResult<()> {
         let mut open = self.clipboard.open()?;
-        check_window(self.win)?;
+        self.editor.check(self.win)?;
         if sequence() != self.expected {
             return Err("剪贴板已变化，请重新触发".into());
         }
         open.put_text(text, &mut self.backup)?;
         drop(open);
         self.changed = true;
+        self.pasted = true;
         self.expected = sequence();
         if !self.clipboard.is_owner() || sequence() != self.expected {
             return Err("剪贴板已变化，请重新触发".into());
         }
         self.send(&[Chord::Paste])?;
+        self.clipboard.wait_for_read()?;
+        // A clipboard monitor might be the first reader. Give the target a
+        // dispatch interval on both sides of the synchronous message.
+        thread::sleep(CLIPBOARD_DELAY);
+        self.editor.wait_for_paste()?;
         thread::sleep(CLIPBOARD_DELAY);
         Ok(())
     }

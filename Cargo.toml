@@ -4,7 +4,7 @@ members = ["crates/retalk-core", "crates/retalk-platform", "crates/retalk-app"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.2"
+version = "0.2.0"
 publish = false
 
 [workspace.dependencies]

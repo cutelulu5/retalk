@@ -5,8 +5,14 @@ use retalk_core::{
     ProviderConfig,
 };
 use retalk_platform::{HotkeySpec, PlatformResult};
-use std::{io, net::IpAddr, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use std::{net::IpAddr, time::Duration};
+use tokio::time::timeout;
+#[cfg(not(windows))]
+use std::{io, process::Stdio};
+#[cfg(not(windows))]
+use tokio::{io::AsyncWriteExt, process::Command};
+#[cfg(windows)]
+use retalk_core::config::store_windows_secret as store_keyring;
 use zeroize::Zeroizing;
 
 /// Local servers can deliberately run without authentication. No network
@@ -125,6 +131,7 @@ async fn store_key(provider: &ProviderConfig, key: &str) -> PlatformResult<Strin
     Ok(format!("local://retalk/{}", provider.id))
 }
 
+#[cfg(not(windows))]
 async fn store_keyring(account: &str, key: &str) -> io::Result<()> {
     // Match retalk-core's lookup attributes/backend. Never send the key in
     // argv, an environment variable, captured output, or an error message.
@@ -137,16 +144,13 @@ async fn store_keyring(account: &str, key: &str) -> io::Result<()> {
             result => return result,
         }
     }
-    let backend = if cfg!(windows) {
-        "keyring.backends.Windows.WinVaultKeyring"
-    } else {
-        "keyring.backends.SecretService.Keyring"
-    };
+    let backend = "keyring.backends.SecretService.Keyring";
     let mut cmd = Command::new("keyring");
     cmd.args(["-b", backend, "set", "retalk", account]);
     write_stdin(&mut cmd, key, true).await
 }
 
+#[cfg(not(windows))]
 async fn write_stdin(cmd: &mut Command, key: &str, newline: bool) -> io::Result<()> {
     let mut child = cmd.kill_on_drop(true).stdin(Stdio::piped())
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
@@ -200,7 +204,7 @@ mod tests {
         assert!(validate_model(&form.config).is_err());
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn save_prefers_verified_keyring_and_falls_back_to_a_local_reference() {
         use std::{env, fs};
@@ -208,13 +212,9 @@ mod tests {
         // Run the real save and lookup commands in isolated child processes.
         // Never change the test runner's PATH or point it at a real keyring.
         let Ok(case) = env::var(CASE) else {
-            #[cfg(target_os = "linux")]
             let cases = ["missing", "locked", "unreadable", "stale", "verified", "keyring-cli"];
-            #[cfg(not(target_os = "linux"))]
-            let cases = ["missing"];
             for case in cases {
                 let root = tempfile::tempdir().unwrap();
-                #[cfg(target_os = "linux")]
                 if case != "missing" {
                     use std::os::unix::fs::PermissionsExt;
                     let tool = root.path().join(if case == "keyring-cli" { "keyring" } else { "secret-tool" });

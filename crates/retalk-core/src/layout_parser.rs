@@ -8,7 +8,8 @@ mod tests;
 pub use mail::is_email_window;
 
 use crate::{
-    ChatContext, ChatMessage, ConversationKind, OcrBox, Rect, ScreenPoint, SenderRole,
+    profiles::ProfileSkip, ChatContext, ChatMessage, ConversationKind, OcrBox, Rect, ScreenPoint,
+    SenderRole,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -41,10 +42,11 @@ pub fn parse_context(
 ) -> ChatContext {
     let w = i32::try_from(width).unwrap_or(i32::MAX);
     let h = i32::try_from(height).unwrap_or(i32::MAX);
-    let top = pct(h, 12);
+    let top = area.and_then(|a| a.header).unwrap_or_else(|| pct(h, 12));
     let email = is_email_window(app_name, window_title);
     let area = area.unwrap_or_else(|| ChatArea::default_for(h));
     let input = area.bottom.min(h);
+    let w = if email { w } else { w.min(area.right) };
     let frame = if email { Rect::new(0, 0, w, h) } else { Rect::new(area.left, 0, w, input) };
     let mut lines = collect_lines(boxes, frame);
     let left = if email {
@@ -90,6 +92,65 @@ pub fn parse_context(
     ctx
 }
 
+/// A plausible display label for the preview is not always a reliable identity.
+/// Personalization requires one unambiguous, high-confidence IM header.
+pub(crate) fn direct_contact<'a>(
+    ctx: &'a ChatContext, area: Option<ChatArea>, boxes: &[OcrBox], app: &str,
+) -> Result<&'a str, ProfileSkip> {
+    use ProfileSkip::{NoMessages, NotPrivate, UnclearHeader, Unsupported};
+    let panel = area.ok_or(Unsupported)?;
+    let header = panel.header.ok_or(Unsupported)?;
+    let name = ctx.contact_name.as_deref().ok_or(UnclearHeader)?.trim();
+    static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)群|频道|讨论组|聊天室|会议室|文件传输助手|服务通知|订阅号|公众号|成员|[（(\[]\s*\d+\s*人?\s*[）)\]]|\d+\s*人$|\b(group|channel|members?)\b",
+    ).unwrap());
+    if ctx.kind != ConversationKind::InstantMessage {
+        return Err(Unsupported);
+    }
+    if GROUP.is_match(name)
+        || ctx.messages.iter().any(|m| m.speaker.is_some()
+            || (m.sender == SenderRole::System && m.text.contains('群')))
+    {
+        return Err(NotPrivate);
+    }
+    if !ctx.messages.iter().any(|m| matches!(m.sender, SenderRole::Other | SenderRole::Me)) {
+        return Err(NoMessages);
+    }
+    if name.chars().count() > 64 || name.chars().any(char::is_control) || !is_contact_label(name) {
+        return Err(UnclearHeader);
+    }
+    let labels = boxes.iter().filter(|b| {
+        let center = b.rect.center();
+        center.y >= 0 && center.y < header && center.x >= panel.left && center.x < panel.right
+            && is_contact_label(b.text.trim())
+    });
+    // WeChat header icons can yield several weak OCR labels. Only trust an
+    // exact match to the preview name, and require stronger evidence then.
+    let mut confidence = None;
+    let mut threshold = 0.85;
+    for label in labels {
+        let text = label.text.trim();
+        if GROUP.is_match(text) {
+            return Err(NotPrivate);
+        }
+        if text == name {
+            if confidence.is_some() {
+                return Err(UnclearHeader);
+            }
+            confidence = Some(label.confidence);
+        } else if app == "wechat" && (0.0..0.70).contains(&label.confidence) {
+            threshold = 0.95;
+        } else {
+            return Err(UnclearHeader);
+        }
+    }
+    if confidence.is_some_and(|score| (threshold..=1.0).contains(&score)) {
+        Ok(name)
+    } else {
+        Err(UnclearHeader)
+    }
+}
+
 // Some engines return word boxes and others full lines. Join neighbours only
 // within a row and at typographic distances. A gutter must survive this step.
 fn collect_lines(boxes: &[OcrBox], frame: Rect) -> Vec<Line> {
@@ -126,7 +187,7 @@ fn collect_lines(boxes: &[OcrBox], frame: Rect) -> Vec<Line> {
                 let gap = word.rect.x1 - prev.rect.x2;
                 let em = prev.rect.height().max(word.rect.height());
                 if gap <= em {
-                    // Tesseract often separates Chinese into single characters.
+                    // Join CJK fragments without introducing spaces.
                     let latin = |c: Option<char>| {
                         c.is_some_and(|c| c.is_ascii_alphanumeric())
                     };

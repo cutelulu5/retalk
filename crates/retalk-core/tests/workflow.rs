@@ -1,45 +1,41 @@
-//! A local, reproducible path from Tesseract coordinates to a clean, restored
+//! A local, reproducible path from OCR coordinates to a clean, restored
 //! reply. Coordinates reproduce overlapping word boxes from a synthetic CJK UI.
 
 use retalk_core::{
     config::RoleMemory, layout_parser::parse_layout,
-    llm::ThinkFilter, ocr::parse_tesseract_tsv, privacy::PiiMasker,
+    llm::ThinkFilter, OcrBox, Rect, privacy::PiiMasker,
     prompt::build_masked_prompt, RelationshipRole, ReplyMode, ScreenPoint, SenderRole,
 };
 
 #[test]
 fn overlapping_cjk_words_and_scrolled_draft_keep_the_full_intent_private() {
-    let tsv = "\
-level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
-5\t1\t1\t1\t1\t1\t46\t32\t42\t22\t96\t搜索
-5\t1\t2\t1\t1\t1\t289\t35\t189\t26\t90\t王总（甲方）
-5\t1\t3\t1\t1\t1\t42\t140\t41\t21\t93\t其他联系人
-5\t1\t4\t1\t1\t1\t197\t142\t38\t12\t96\t14:20
-4\t1\t6\t1\t1\t0\t319\t177\t185\t22\t-1\t
-5\t1\t6\t1\t1\t1\t319\t177\t150\t22\t93\t演示
-5\t1\t6\t1\t1\t2\t372\t173\t24\t37\t90\t稿
-5\t1\t6\t1\t1\t3\t395\t177\t45\t22\t95\t准备
-5\t1\t6\t1\t1\t4\t439\t173\t18\t37\t96\t好
-5\t1\t6\t1\t1\t5\t456\t173\t21\t37\t93\t了
-5\t1\t6\t1\t1\t6\t474\t179\t30\t20\t91\t吗
-5\t1\t6\t1\t1\t7\t495\t173\t12\t37\t93\t?
-5\t1\t7\t1\t1\t1\t319\t206\t139\t22\t95\t需要打印两份。
-4\t1\t8\t1\t1\t0\t831\t266\t86\t21\t-1\t
-5\t1\t8\t1\t1\t1\t831\t266\t86\t21\t96\t还
-5\t1\t8\t1\t1\t2\t860\t262\t21\t36\t97\t有
-5\t1\t8\t1\t1\t3\t881\t266\t25\t21\t92\t两
-5\t1\t8\t1\t1\t4\t905\t262\t15\t36\t94\t页
-5\t1\t9\t1\t1\t1\t41\t660\t86\t22\t93\t私密摘要
-5\t1\t10\t1\t1\t1\t305\t651\t151\t22\t92\t明天上午能完成
-4\t1\t11\t1\t1\t0\t304\t682\t119\t22\t-1\t
-5\t1\t11\t1\t1\t1\t304\t682\t64\t22\t96\t您
-5\t1\t11\t1\t1\t2\t337\t678\t19\t37\t96\t看
-5\t1\t11\t1\t1\t3\t372\t685\t7\t16\t96\t可
-5\t1\t11\t1\t1\t4\t377\t684\t46\t20\t93\t以
-5\t1\t11\t1\t1\t5\t401\t678\t17\t37\t92\t吗
-5\t1\t11\t1\t1\t6\t417\t678\t11\t37\t92\t?
-5\t1\t12\t1\t1\t1\t894\t753\t34\t18\t93\t发送";
-    let boxes = parse_tesseract_tsv(tsv).unwrap();
+    let boxes = vec![
+        OcrBox::new("搜索", Rect::new(46, 32, 88, 54), 0.96),
+        OcrBox::new("王总（甲方）", Rect::new(289, 35, 478, 61), 0.90),
+        OcrBox::new("其他联系人", Rect::new(42, 140, 83, 161), 0.93),
+        OcrBox::new("14:20", Rect::new(197, 142, 235, 154), 0.96),
+        OcrBox::new("演示", Rect::new(319, 177, 469, 199), 0.93),
+        OcrBox::new("稿", Rect::new(372, 177, 396, 199), 0.90),
+        OcrBox::new("准备", Rect::new(395, 177, 440, 199), 0.95),
+        OcrBox::new("好", Rect::new(439, 177, 457, 199), 0.96),
+        OcrBox::new("了", Rect::new(456, 177, 477, 199), 0.93),
+        OcrBox::new("吗", Rect::new(474, 177, 504, 199), 0.91),
+        OcrBox::new("?", Rect::new(495, 177, 504, 199), 0.93),
+        OcrBox::new("需要打印两份。", Rect::new(319, 206, 458, 228), 0.95),
+        OcrBox::new("还", Rect::new(831, 266, 917, 287), 0.96),
+        OcrBox::new("有", Rect::new(860, 266, 881, 287), 0.97),
+        OcrBox::new("两", Rect::new(881, 266, 906, 287), 0.92),
+        OcrBox::new("页", Rect::new(905, 266, 917, 287), 0.94),
+        OcrBox::new("私密摘要", Rect::new(41, 660, 127, 682), 0.93),
+        OcrBox::new("明天上午能完成", Rect::new(305, 651, 456, 673), 0.92),
+        OcrBox::new("您", Rect::new(304, 682, 368, 704), 0.96),
+        OcrBox::new("看", Rect::new(337, 682, 356, 704), 0.96),
+        OcrBox::new("可", Rect::new(372, 682, 379, 704), 0.96),
+        OcrBox::new("以", Rect::new(377, 682, 423, 704), 0.93),
+        OcrBox::new("吗", Rect::new(401, 682, 418, 704), 0.92),
+        OcrBox::new("?", Rect::new(417, 682, 423, 704), 0.92),
+        OcrBox::new("发送", Rect::new(894, 753, 928, 771), 0.93),
+    ];
     let ctx = parse_layout("微信", "微信", 1000, 800, &boxes);
     assert_eq!(ctx.messages.len(), 2);
     assert_eq!(ctx.messages[0].sender, SenderRole::Other);

@@ -11,13 +11,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_amd64.deb"><strong>下载 AMD64</strong></a>
+  <a href="https://github.com/cutelulu5/retalk/releases">已发布版本</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_arm64.deb"><strong>下载 ARM64</strong></a>
+  <a href="docs/guide.md">安装与使用</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/cutelulu5/retalk/releases/tag/v0.1.2">版本说明与校验文件</a>
-  &nbsp; · &nbsp;
-  <a href="docs/guide.md">使用指南</a>
+  <a href="docs/guide.md#从源码构建">从源码构建</a>
 </p>
 
 ## 「周五能看到初稿吗？」
@@ -29,51 +27,46 @@
 | 留空，按 <kbd>Alt</kbd> + <kbd>R</kbd> | 写下「周五来不及，下周二给」，按 <kbd>Alt</kbd> + <kbd>R</kbd> |
 | ![预测回复示例，先确认进度再答复交付时间](docs/images/reply.png) | ![润色草稿示例，保留下周二的交付时间](docs/images/revision.png) |
 
-浮窗就在输入框旁边。按 <kbd>Tab</kbd> 填入或替换，<kbd>Ctrl</kbd> + <kbd>R</kbd> 换一版，<kbd>Esc</kbd> 取消。你也可以直接点击浮窗里的按钮。
+按 **Tab** 填入或替换，**Ctrl+R** 换一版，**Esc** 取消。也可以直接点浮窗里的按钮。润色时会先核对原稿，发现内容已改动就停止替换。发送前请核对姓名、金额和日期。
+
+## 安装 0.2.0
+
+| 系统 | 构建产物 | 用法 |
+| --- | --- | --- |
+| Windows 10 / 11 x64 | `ReTalk-0.2.0-windows-x64-setup.exe` | 双击安装，开始菜单启动 |
+| Windows 10 / 11 x64 免安装版 | `ReTalk-0.2.0-windows-x64.zip` | 完整解压，双击 `ReTalk.exe` |
+| Linux X11，Intel / AMD 64 位 | `retalk_0.2.0-1_amd64.deb` | 在安装包目录执行 `sudo apt install ./retalk_0.2.0-1_amd64.deb` |
+| Linux X11，ARM64 | `retalk_0.2.0-1_arm64.deb` | 在安装包目录执行 `sudo apt install ./retalk_0.2.0-1_arm64.deb` |
+
+本地构建产物与同名 `.sha256` 文件在 `dist/`。升级前请先退出旧进程。[使用指南](docs/guide.md)包含校验、安装、卸载和排错步骤。Linux 需要 X11 会话，暂不支持原生 Wayland。
+
+1. 首次启动会打开设置。默认使用本机 Ollama，请先启动服务，选择已经安装的模型。也可以填写自己的 OpenAI 兼容接口或选择服务预设。
+2. 点击「测试连接」，然后「保存配置」。回到聊天输入框按 **Alt+R**。再次打开应用图标即可修改设置。
+3. 在「回复偏好」里写上你常用的表达方式。例如「先说结论，再说下一步」。可以给甲方、乙方、领导、同事分别设置偏好，也能新建「项目负责人」等身份，在预览时切换。
 
 ## 让回复更像你
 
-- **同一句话，换个语气。** 给领导先说结论，跟同事自然一点。可在浮窗里切换甲方、乙方、领导或同事。识别出联系人后，ReTalk 会在本机记住你选的角色。
-- **光标停在句中也能改整段。** ReTalk 从编辑器读取光标前后的文字，包括滚动到上方的内容。预览期间改过原稿，回填前会核对，避免覆盖新内容。
-- **模型由你选。** 内置 DeepSeek、通义千问、硅基流动、OpenAI 和本机 Ollama 预设，也能填入自己的 OpenAI 兼容接口。输出上限设为 `0` 时，长度由模型服务决定。超时设为 `0` 时，客户端会持续等待，随时可取消。
+- **按联系人记住角色**。识别出联系人后，浮窗中手动选择的角色会保存在本机。给多个账号设置不同分组，可以把同名联系人分开。
+- **可选的私聊风格学习**。在「联系人」中开启后，ReTalk 会在触发时统计双方的表达习惯。你可以为某个人指定称呼、只用手写偏好、停用学习或清除记录。默认关闭。
+- **选择生成方式**。支持本机 Ollama、DeepSeek、通义千问、硅基流动、OpenAI 预设与自定义服务。可调输入字数、输出上限、超时、温度和流式输出，支持检测模型的深度思考开关。
 
 <details>
-<summary>查看模型服务与通用设置</summary>
+<summary>查看四个设置页面</summary>
 
-| 模型服务 | 通用设置 |
+| 模型服务 | 回复偏好 |
 | --- | --- |
-| ![选择模型、测试连接并调整生成偏好](docs/images/config.png) | ![设置触发键、默认角色、脱敏与排除应用](docs/images/system.png) |
+| ![配置服务、生成参数和思考模式](docs/images/config.png) | ![编辑通用偏好和自定义身份](docs/images/styles.png) |
+| **联系人** | **通用设置** |
+| ![按账号分组管理联系人画像，示例中已开启学习](docs/images/contacts.png) | ![设置触发键、默认角色、脱敏和排除应用](docs/images/system.png) |
 
 </details>
 
-## 安装与第一次使用
-
-当前提供 **Linux X11** 环境的 Debian 系安装包，适用于使用 X11 的 UKUI 等桌面。原生 Wayland 暂未支持。运行 `dpkg --print-architecture` 可确认架构。
-
-| 你的电脑 | 安装包 | 校验文件 |
-| --- | --- | --- |
-| Intel 或 AMD 64 位 | [amd64.deb](https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_amd64.deb) | [SHA-256](https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_amd64.deb.sha256) |
-| 64 位 ARM（AArch64） | [arm64.deb](https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_arm64.deb) | [SHA-256](https://github.com/cutelulu5/retalk/releases/download/v0.1.2/retalk_0.1.2-1_arm64.deb.sha256) |
-
-把对应架构的两个文件放在同一目录，在该目录运行以下命令。**升级前**请先在浮窗右上角选择「··· → 退出 ReTalk」，避免旧进程继续响应热键。
-
-```sh
-deb="retalk_0.1.2-1_$(dpkg --print-architecture).deb"
-sha256sum -c "$deb.sha256" && sudo apt install "./$deb"
-```
-
-1. 从应用菜单启动 **ReTalk**。选择模型服务，核对模型名，按需填入 API Key。本机 Ollama 需已启动并装好对应模型。
-2. 点击「测试连接」，然后「保存配置」。再次打开应用图标就能修改设置。
-3. 回到聊天窗口，点一下输入框，按 <kbd>Alt</kbd> + <kbd>R</kbd>。发送前请核对姓名、日期和承诺。
-
-想确认版本和本地 OCR 是否可用？运行 `retalk --check`，它不会截图或请求模型。
-
 ## 聊天内容去了哪里？
 
-按热键后，ReTalk 在本机用 Tesseract 从当前窗口识别**聊天对象和可见记录**。草稿直接从编辑器读取。截图留在本机，生成时会把识别到的上下文、角色和草稿等文字发给你选择的模型服务。想让文字也留在本机，可以使用本地运行的模型。
+截图在本机用 [PP-OCRv6 Small](docs/chinese-ocr.md) 识别。ReTalk 不上传截图。生成时，识别到的会话文字、草稿和相关偏好会发给**你选择的模型服务**。需要文字也留在电脑上时，请使用本机运行的模型。
 
-「通用设置」可开启敏感信息脱敏，也能排除指定应用。识别和脱敏都有可能遗漏。密钥优先写入系统凭据库，不可用时会写入本机私有的明文文件。详见[凭据存储和配置](docs/guide.md#配置)。
+联系人画像只保存在本地 SQLite 数据库，包含备注、偏好、表达统计和去重标记，不存聊天原文或截图。通用设置可开启敏感信息脱敏、排除指定应用。识别和脱敏都可能遗漏。密钥优先写入系统凭据库，无法使用时可能写入本机明文文件。详见[数据与凭据](docs/guide.md#数据与凭据)。
 
 ---
 
-[安装、排错与源码构建](docs/guide.md) · [设计文档](DESIGN.md) · [反馈问题](https://github.com/cutelulu5/retalk/issues)
+[使用指南](docs/guide.md) · [设计文档](DESIGN.md) · [反馈问题](https://github.com/cutelulu5/retalk/issues)

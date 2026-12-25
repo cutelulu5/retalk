@@ -14,7 +14,7 @@ fn interact(ctx: &egui::Context, state: &Preview, scale: f32, events: Vec<Event>
     input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
     let mut next = Next::Wait;
     let mut role = state.role.clone();
-    let output = ctx.run(input, |ctx| next = preview_card(ctx, state, &mut role));
+    let output = ctx.run(input, |ctx| next = preview_card(ctx, state, &mut role).0);
     (output, next, role)
 }
 
@@ -24,7 +24,12 @@ fn render(ctx: &egui::Context, state: &Preview, scale: f32, events: Vec<Event>) 
 
 #[test]
 fn role_and_more_menus_respond_to_clicks_with_the_chat_still_focused() {
-    let state = Preview { phase: Phase::Ready, contact: "陈经理".into(), ..Default::default() };
+    let state = Preview {
+        phase: Phase::Ready,
+        contact: "陈经理".into(),
+        profile_status: "姓名不明确，已跳过画像".into(),
+        ..Default::default()
+    };
     for item in ["甲方", "设置", "退出 ReTalk"] {
         let ctx = egui::Context::default();
         setup(&ctx);
@@ -43,6 +48,11 @@ fn role_and_more_menus_respond_to_clicks_with_the_chat_still_focused() {
         };
         click(menu);
         let open = render(&ctx, &state, 1.75, vec![]);
+        if item != "甲方" {
+            let (status, clip) = text(&open, &state.profile_status);
+            assert!(clip.contains_rect(status.visual_bounding_rect()));
+            assert!(status.visual_bounding_rect().bottom() < text(&open, "设置").0.pos.y);
+        }
         let choice = text(&open, item).0.visual_bounding_rect();
         assert!(choice.bottom() < OVERLAY_SIZE.1 as f32);
         let (_, next, role) = click(choice.center());
@@ -163,4 +173,42 @@ fn mouse_actions_match_shortcuts_without_focusing_or_accepting_partial_text() {
         render(&ctx, &state, 1.0, click(true));
         assert!(interact(&ctx, &state, 1.0, click(false)).1 == expected);
     }
+}
+
+#[test]
+fn wrapped_body_grows_and_respects_monitor_edges() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let area = Rect::from_min_size(egui::pos2(-1280., 32.), vec2(1280., 800.));
+    let anchor = egui::pos2(-480., 628.);
+    let mut sizing = Sizing::default();
+    for (count, expected) in [(1, 204.), (6, 276.), (60, 576.)] {
+        let state = Preview {
+            phase: Phase::Ready,
+            text: vec!["工作周报"; count].join("\n"),
+            ..Default::default()
+        };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 204.))),
+            ..Default::default()
+        };
+        let mut h = 0.;
+        let _ = ctx.run(input, |ctx| h = preview_card(ctx, &state, &mut state.role.clone()).1);
+        let card = sizing.layout(anchor, area, h, None);
+        assert!(area.contains_rect(card));
+        assert!((card.height() - expected).abs() < 2., "{count} lines: {card:?}");
+        sizing.last = Some(card);
+    }
+}
+
+#[test]
+fn drag_overrides_auto_size_for_the_rest_of_the_preview() {
+    let anchor = egui::pos2(20., 30.);
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.));
+    let mut sizing = Sizing::default();
+    sizing.last = Some(sizing.layout(anchor, area, 26., None));
+    let drag = Drag { edges: vec2(1., 1.), pointer: egui::pos2(787., 490.) };
+    let card = sizing.layout(anchor, area, 26., Some(drag));
+    assert_eq!(card.size(), vec2(787., 490.));
+    assert_eq!(sizing.layout(anchor, area, 3000., None), card);
 }

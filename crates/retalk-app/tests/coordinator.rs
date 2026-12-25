@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use retalk_app::coordinator::{Coordinator, Phase, Preview, OVERLAY_SIZE};
 use retalk_core::{
     config::{AppConfig, RoleMemory},
-    llm::test_transport,
+    llm::{test_transport, Thinking, ThinkingApi},
     ocr::{LocalOcrManager, OcrEngine, OcrError},
     OcrBox, Rect, RelationshipRole, ScreenPoint,
 };
@@ -44,12 +44,15 @@ impl OcrEngine for MockOcr {
         // have no access to the actual pixels of the editor.
         assert_eq!(image.get_pixel(25, 396).0, [255; 4]);
         assert_eq!(image.get_pixel(25, 106).0, [0; 4]);
-        if self.visible == "OCR_ERROR" { return Err(OcrError::CliFailed); }
+        if self.visible == "OCR_ERROR" { return Err(OcrError::Inference); }
         let mut boxes = vec![
             OcrBox::new(self.header, Rect::new(20, 12, 80, 35), 1.0),
             OcrBox::new("周五能交付吗？", Rect::new(28, 96, 176, 118), 1.0),
         ];
-        if self.visible == "发送" {
+        if self.visible == "NOISY_HEADER" {
+            boxes.push(OcrBox::new("x", Rect::new(212, 14, 230, 29), 0.512));
+            boxes.push(OcrBox::new("O", Rect::new(585, 16, 601, 31), 0.639));
+        } else if self.visible == "发送" {
             boxes.push(OcrBox::new("发送", Rect::new(554, 441, 615, 466), 1.0));
         } else if !self.visible.is_empty() {
             boxes.push(OcrBox::new(self.visible, Rect::new(25, 397, 242, 419), 1.0));
@@ -139,6 +142,13 @@ impl Server {
     }
 
     async fn request(&self) -> Request {
+        let (stream, body) = self.receive().await;
+        assert_eq!(body["stream"], true);
+        let prompt = body["messages"][1]["content"].as_str().unwrap().to_owned();
+        Request { stream, prompt }
+    }
+
+    async fn receive(&self) -> (Box<dyn Connection>, Value) {
         timeout(LIMIT, async {
             let stream: Box<dyn Connection> = match self {
                 Self::Tcp(listener) => Box::new(listener.accept().await.unwrap().0),
@@ -161,9 +171,7 @@ impl Server {
             reader.read_exact(&mut bytes).await.unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], "test-model");
-            assert_eq!(body["stream"], true);
-            let prompt = body["messages"][1]["content"].as_str().unwrap().to_owned();
-            Request { stream: reader.into_inner(), prompt }
+            (reader.into_inner(), body)
         }).await.unwrap()
     }
 }
@@ -209,8 +217,8 @@ async fn direct_reply_streams_and_only_a_completed_tab_inserts() {
     assert!(req.prompt.contains("周五能交付吗？"));
     assert!(!req.prompt.contains("raw_draft"));
     req.open().await;
-    req.delta("<think>不应展示</think>收到").await;
-    let view = timeout(LIMIT, app.ui.wait_for(|ui| ui.text == "收到")).await.unwrap().unwrap().clone();
+    req.delta("<think>不应展示</think>收到。").await;
+    let view = timeout(LIMIT, app.ui.wait_for(|ui| ui.text == "收到。")).await.unwrap().unwrap().clone();
     assert_eq!(view.phase, Phase::Streaming);
     assert_eq!(view.contact, "小陈");
     assert_eq!(view.role, RelationshipRole::Auto);
@@ -218,14 +226,14 @@ async fn direct_reply_streams_and_only_a_completed_tab_inserts() {
     assert!(!view.polish);
     assert!(app.platform.preview_key_grabbed());
     assert_eq!(app.platform.draft(), "");
-    req.done("，我先确认排期。").await;
+    req.done("我先确认排期。").await;
     let ready = app.wait(Phase::Ready).await;
-    assert_eq!(ready.text, "收到，我先确认排期。");
+    assert_eq!(ready.text, "收到。我先确认排期");
     // Distinguish insertion from a destructive replacement even on this path.
     app.platform.set_draft("补充：");
     app.key(PreviewAccept);
     app.idle().await;
-    assert_eq!(app.platform.draft(), "补充：收到，我先确认排期。");
+    assert_eq!(app.platform.draft(), "补充：收到。我先确认排期");
     assert!(!app.platform.emit(PreviewAccept).unwrap());
 }
 
@@ -249,7 +257,7 @@ async fn polish_uses_full_draft_masks_pii_then_replaces_after_unmask() {
     let rect = app.platform.get_active_window().unwrap().rect;
     let anchor = ScreenRect { x: 230, y: 432, width: 1, height: 0 };
     assert_eq!(preview.position, compute_overlay_position(anchor, OVERLAY_SIZE, rect));
-    assert_eq!(preview.text, "周五无法交付，请联系13800138000。");
+    assert_eq!(preview.text, "周五无法交付，请联系13800138000");
     app.key(PreviewAccept);
     app.idle().await;
     assert_eq!(app.platform.draft(), preview.text);
@@ -413,7 +421,7 @@ async fn wechat_missing_short_draft_and_empty_editor_with_send_button() {
         assert_eq!(app.platform.draft(), draft);
         app.key(PreviewAccept);
         app.idle().await;
-        assert_eq!(app.platform.draft(), "周五可以交付。");
+        assert_eq!(app.platform.draft(), "周五可以交付");
     }
 }
 
@@ -436,8 +444,20 @@ async fn missing_ocr_allows_rewriting_and_explains_what_empty_prediction_needs()
     assert!(app.wait(Phase::Ready).await.polish);
     app.coordinator.accept();
     app.idle().await;
-    assert_eq!(app.platform.draft(), "明早十点前没问题。");
+    assert_eq!(app.platform.draft(), "明早十点前没问题");
     assert_eq!(app.ocr_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn failed_inference_stops_empty_draft_prediction_and_surfaces_the_error() {
+    let server = Server::start().await;
+    let mut app = App::new("", "OCR_ERROR", |config| server.configure(config));
+    app.key(TriggerHotkey);
+    let error = app.wait(Phase::Error).await;
+    assert!(error.text.contains("PP-OCRv6 Small"));
+    assert_eq!(app.ocr_calls.load(Ordering::SeqCst), 1);
+    assert!(!app.platform.preview_key_grabbed());
+    assert!(app.platform.draft().is_empty());
 }
 
 #[tokio::test]
@@ -454,10 +474,11 @@ async fn long_draft_and_reply_survive_conflicting_or_failed_ocr() {
         assert_eq!(req.prompt.contains("周五能交付吗？"), ocr != "OCR_ERROR");
         req.open().await;
         req.done(&reply).await;
-        assert_eq!(app.wait(Phase::Ready).await.text, reply);
+        let expected = reply.strip_suffix('。').unwrap();
+        assert_eq!(app.wait(Phase::Ready).await.text, expected);
         app.key(PreviewAccept);
         app.idle().await;
-        assert_eq!(app.platform.draft(), reply);
+        assert_eq!(app.platform.draft(), expected);
     }
 }
 
@@ -516,4 +537,254 @@ async fn focus_loss_dismisses_preview_without_touching_the_new_window() {
     app.idle().await;
     assert_eq!(app.platform.draft(), "另一窗口");
     assert!(!app.platform.emit(PreviewAccept).unwrap());
+}
+
+#[tokio::test]
+async fn input_limit_checks_characters_before_generation_and_keeps_draft() {
+    let server = Server::start().await;
+    let mut app = App::with_ocr("周一见", None, |c| {
+        server.configure(c);
+        c.input_chars = 2;
+    });
+    app.key(TriggerHotkey);
+    assert!(app.wait(Phase::Error).await.text.contains("超过 2 字"));
+    assert_eq!(app.platform.draft(), "周一见");
+    app.key(PreviewCancel);
+    app.idle().await;
+    app.platform.set_draft("周一");
+    app.key(TriggerHotkey);
+    let mut req = server.request().await;
+    assert!(req.prompt.contains("<raw_draft>周一</raw_draft>"));
+    req.open().await;
+    req.done("周一见。").await;
+    app.wait(Phase::Ready).await;
+    app.key(PreviewCancel);
+    app.idle().await;
+    assert_eq!(app.platform.draft(), "周一");
+}
+
+#[tokio::test]
+async fn email_keeps_the_final_period() {
+    let server = Server::start().await;
+    let mut app = App::with_ocr("已收到", None, |cfg| server.configure(cfg));
+    let mut window = app.platform.get_active_window().unwrap();
+    window.app_name = "Thunderbird".into();
+    app.platform.set_active_window(window);
+    app.key(TriggerHotkey);
+    let mut req = server.request().await;
+    req.open().await;
+    req.done("邮件已收到。").await;
+    assert_eq!(app.wait(Phase::Ready).await.text, "邮件已收到。");
+}
+
+#[tokio::test]
+async fn chat_preserves_internal_periods_and_expressive_endings() {
+    let server = Server::start().await;
+    let mut app = App::new("原稿", "", |cfg| server.configure(cfg));
+    for (text, expected) in [
+        ("我看过了。\n稍后回复。  \n", "我看过了。\n稍后回复"),
+        ("已收到。明天可以吗？", "已收到。明天可以吗？"),
+        ("好。谢谢！", "好。谢谢！"),
+        ("稍等……", "稍等……"),
+        ("嗯。。", "嗯。。"),
+        ("版本 1.2.3.", "版本 1.2.3."),
+        ("他说「知道了。」", "他说「知道了。」"),
+    ] {
+        app.key(TriggerHotkey);
+        let mut req = server.request().await;
+        req.open().await;
+        req.done(text).await;
+        assert_eq!(app.wait(Phase::Ready).await.text, expected);
+        app.key(PreviewCancel);
+        app.idle().await;
+    }
+}
+
+#[tokio::test]
+async fn inferred_and_manual_styles_are_isolated_and_ignore_legacy_periods() {
+    let server = Server::start().await;
+    let mut app = App::with_header("", Some(""), "陈总", |cfg| {
+        server.configure(cfg);
+        cfg.privacy.pii_masking = true;
+        cfg.styles = serde_json::from_value(json!({
+            "general": "简短 <自然> 13800138000", "omit_period": false,
+            "roles": {
+                "Client": {"text": "正式称呼", "omit_period": false},
+                "Colleague": {"text": "轻松随和", "omit_period": null}
+            }
+        })).unwrap();
+    });
+    app.key(TriggerHotkey);
+    let mut req = server.request().await;
+    assert!(req.prompt.contains("<general_style>简短 &lt;自然&gt; [PHONE_1]</general_style>"));
+    assert!(req.prompt.contains("<role_style>正式称呼</role_style>"));
+    assert!(!req.prompt.contains("轻松随和"));
+    req.open().await;
+    req.done("好的，稍后确认。").await;
+    assert_eq!(app.wait(Phase::Ready).await.text, "好的，稍后确认");
+    app.coordinator.choose_role(RelationshipRole::Colleague);
+    let mut req = server.request().await;
+    assert!(req.prompt.contains("轻松随和") && !req.prompt.contains("正式称呼"));
+    req.open().await;
+    req.done("好，我看看。").await;
+    assert_eq!(app.wait(Phase::Ready).await.text, "好，我看看");
+}
+
+#[tokio::test]
+async fn profiles_are_opt_in_and_edits_take_effect_without_recapturing() {
+    use retalk_core::profiles::{ContactBook, Manage, Mode, Preferences};
+    for enabled in [false, true] {
+        let server = Server::start().await;
+        let mut app = App::new("", "NOISY_HEADER", |c| {
+            server.configure(c);
+            c.profiles.enabled = enabled;
+            c.profiles.account = "工作".into();
+        });
+        let mut window = app.platform.get_active_window().unwrap();
+        window.app_name = "WeChat".into();
+        app.platform.set_active_window(window);
+        let book = ContactBook::beside(&app.dir.path().join("roles.json"));
+        app.key(TriggerHotkey);
+        let mut first = server.request().await;
+        assert!(!first.prompt.contains("<contact_style>"));
+        // The very first capture adds the contact before any reply or Tab.
+        let rows = book.manage(Manage::List { account: "工作".into() }).unwrap();
+        assert_eq!(rows.len(), usize::from(enabled));
+        first.open().await;
+        first.done("收到。").await;
+        let view = app.wait(Phase::Ready).await;
+        assert_eq!(view.text, "收到");
+        if !enabled {
+            assert!(view.profile_status.is_empty());
+            assert!(!view.profile_active);
+            assert!(!app.dir.path().join("reply-contacts.sqlite3").exists());
+            app.coordinator.shutdown().await;
+            continue;
+        }
+        assert_eq!(view.profile_status, "画像学习中");
+        assert!(view.profile_active);
+        let row = book.manage(Manage::List { account: "工作".into() }).unwrap().pop().unwrap();
+        assert_eq!(row.counts, [0, 1]);
+        assert_eq!(row.name, "小陈");
+        let prefs = Preferences {
+            mode: Mode::Manual, text: "称呼小陈，先说进度".into(), ..Default::default()
+        };
+        book.manage(Manage::Update { account: "工作".into(), id: row.id, preferences: prefs }).unwrap();
+        app.key(PreviewRegenerate);
+        let mut second = server.request().await;
+        assert!(second.prompt.contains("<contact_style>称呼小陈，先说进度</contact_style>"));
+        second.open().await;
+        second.done("小陈，收到。我先看一下。").await;
+        let view = app.wait(Phase::Ready).await;
+        assert_eq!(view.profile_status, "仅用手动偏好");
+        assert_eq!(view.text, "小陈，收到。我先看一下");
+        book.manage(Manage::Delete { account: "工作".into(), id: row.id }).unwrap();
+        app.key(PreviewSwitchRole);
+        let third = server.request().await;
+        assert!(!third.prompt.contains("<contact_style>"));
+        assert_eq!(app.ocr_calls.load(Ordering::SeqCst), 1);
+        assert!(book.manage(Manage::List { account: "工作".into() }).unwrap().is_empty());
+        assert!(!app.ui.borrow().profile_active);
+        app.coordinator.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn group_preview_explains_why_no_profile_was_added() {
+    let server = Server::start().await;
+    let mut app = App::with_header("", Some("NOISY_HEADER"), "项目组(9)", |c| {
+        server.configure(c);
+        c.profiles.enabled = true;
+    });
+    let mut window = app.platform.get_active_window().unwrap();
+    window.app_name = "WeChat".into();
+    app.platform.set_active_window(window);
+    app.key(TriggerHotkey);
+    let mut request = server.request().await;
+    request.open().await;
+    request.done("好。").await;
+    let view = app.wait(Phase::Ready).await;
+    assert_eq!(view.contact, "项目组(9)");
+    assert_eq!(view.profile_status, "疑似非私聊，已跳过画像");
+    assert!(!view.profile_active);
+    assert!(!app.dir.path().join("reply-contacts.sqlite3").exists());
+    app.coordinator.shutdown().await;
+}
+
+async fn respond_json(mut stream: Box<dyn Connection>, status: &str, body: Value) {
+    let text = body.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len(),
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_requires_evidence_for_both_states_and_never_uses_chat_text() {
+    use retalk_app::preferences::Form;
+
+    let server = Server::start().await;
+    let mut cfg = AppConfig::default();
+    server.configure(&mut cfg);
+    cfg.styles.general = "private writing preference".into();
+    let client = Form::new(cfg).client().await.unwrap();
+    let run = async {
+        for step in 0..4 {
+            let (stream, body) = server.receive().await;
+            assert_eq!(body["messages"], json!([
+                {"role":"system", "content":"只输出结果。"},
+                {"role":"user", "content":"17乘以23等于多少？"}
+            ]));
+            assert_eq!(body["stream"], false);
+            assert_eq!(body["max_tokens"], 64);
+            assert!(!body.to_string().contains("private writing"));
+            let mut message = json!({"content":"391"});
+            match step {
+                0 => {
+                    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+                    respond_json(stream, "422 Unprocessable Entity", json!({})).await;
+                    continue;
+                }
+                1 => assert_eq!(body["thinking"]["type"], "enabled"), // silently ignored
+                2 => {
+                    assert_eq!(body["reasoning_effort"], "medium");
+                    message["reasoning_content"] = "hidden reasoning".into();
+                }
+                _ => assert_eq!(body["reasoning_effort"], "none"),
+            }
+            respond_json(stream, "200 OK", json!({"choices":[{"message":message}]})).await;
+        }
+    };
+    let (result, ()) = timeout(LIMIT, async { tokio::join!(client.probe_thinking(), run) }).await.unwrap();
+    assert_eq!(result.unwrap(), Some(ThinkingApi::Effort));
+}
+
+#[tokio::test]
+async fn rejected_default_gets_one_retry_but_explicit_thinking_never_changes() {
+    for explicit in [false, true] {
+        let server = Server::start().await;
+        let mut app = App::new("草稿", "", |cfg| {
+            server.configure(cfg);
+            if explicit {
+                cfg.providers[0].thinking = Some(Thinking { api: ThinkingApi::Template, enabled: false });
+            }
+        });
+        app.key(TriggerHotkey);
+        let (stream, first) = server.receive().await;
+        assert_eq!(first["chat_template_kwargs"]["enable_thinking"], false);
+        respond_json(stream, "400 Bad Request", json!({"error":"private response"})).await;
+        if explicit {
+            let error = app.wait(Phase::Error).await;
+            assert!(error.text.contains("400") && !error.text.contains("private response"));
+        } else {
+            let (stream, second) = server.receive().await;
+            assert_eq!(first["messages"], second["messages"]);
+            assert!(second.get("chat_template_kwargs").is_none());
+            let mut retry = Request { stream, prompt: String::new() };
+            retry.open().await;
+            retry.done("成功").await;
+            assert_eq!(app.wait(Phase::Ready).await.text, "成功");
+        }
+    }
 }

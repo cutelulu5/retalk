@@ -272,8 +272,8 @@ impl Clipboard {
         }
         let a = &self.atoms;
         let targets = match self.read(a.TARGETS)? {
-            Some(list) if list.format == 32 => list.bytes.chunks_exact(4)
-                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect(),
+            Some(list) if list.format == 32 => list.bytes.as_chunks::<4>().0
+                .iter().copied().map(u32::from_ne_bytes).collect(),
             _ => vec![a.UTF8_STRING, AtomEnum::STRING.into()],
         };
         // ICCCM control targets can mutate the owning application's selection.

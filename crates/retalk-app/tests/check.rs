@@ -4,12 +4,13 @@ use std::process::Command;
 #[test]
 fn headless_self_check_distinguishes_missing_and_configured_models_without_printing_keys() {
     let profile = tempfile::tempdir().unwrap();
-    let path = profile.path().join("retalk/config.toml");
+    let path = profile.path().join("retalk").join("config.toml");
     let run = || {
         let output = Command::new(env!("CARGO_BIN_EXE_retalk-app"))
             .arg("--check")
             .env("XDG_CONFIG_HOME", profile.path())
             .env("APPDATA", profile.path())
+            .env("RETALK_OCR_OFFLINE", "1")
             .env_remove("DISPLAY")
             .env("RETALK_SELF_CHECK_KEY", "sk-self-check-private")
             .output().unwrap();

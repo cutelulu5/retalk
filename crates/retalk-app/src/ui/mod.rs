@@ -111,7 +111,7 @@ fn role_name(role: &RelationshipRole) -> &'static str {
         RelationshipRole::Leader => "领导",
         RelationshipRole::Vendor => "乙方",
         RelationshipRole::Colleague => "同事",
-        RelationshipRole::Custom(_) => "自定义",
+        RelationshipRole::Custom(_) | RelationshipRole::Named(_) => "自定义",
     }
 }
 
@@ -127,6 +127,7 @@ fn picker(ui: &mut Ui, id: &str, label: &str, width: f32, choices: impl FnOnce(&
         ui.spacing_mut().button_padding = vec2(11.0, if compact { 4.0 } else { 8.0 });
         ui.spacing_mut().icon_width = 12.0;
         egui::ComboBox::from_id_salt(id)
+            .height(if compact { 120.0 } else { 240.0 })
             .width(width)
             .selected_text(RichText::new(label).size(if compact { 13.0 } else { 14.0 }))
             .icon(|ui, rect, _, open| {
@@ -143,9 +144,22 @@ fn picker(ui: &mut Ui, id: &str, label: &str, width: f32, choices: impl FnOnce(&
     });
 }
 
-fn role_picker(ui: &mut Ui, role: &mut RelationshipRole) {
+fn role_picker(ui: &mut Ui, role: &mut RelationshipRole, identities: &[(String, String)]) {
     let width = if ui.spacing().interact_size.y < FIELD_HEIGHT { 78.0 } else { 92.0 };
-    picker(ui, "role", role_name(role), width, |ui| {
+    let label = match role {
+        RelationshipRole::Named(id) => identities.iter().find(|(key, _)| key == id)
+            .map_or("自动", |(_, name)| name.as_str()),
+        _ => role_name(role),
+    };
+    let short = if label.chars().count() > 6 {
+        format!("{}…", label.chars().take(5).collect::<String>())
+    } else { label.to_owned() };
+    let width = if identities.is_empty() { width } else { 126.0 };
+    picker(ui, "role", &short, width, |ui| {
+        ui.set_max_width(220.);
+        for (id, name) in identities {
+            ui.selectable_value(role, RelationshipRole::Named(id.clone()), name.as_str());
+        }
         for choice in retalk_app::coordinator::ROLES {
             let name = role_name(&choice);
             ui.selectable_value(role, choice, name);

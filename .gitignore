@@ -7,4 +7,5 @@
 .env.*
 secrets.toml
 roles.json
+reply-contacts.sqlite3*
 /config.toml

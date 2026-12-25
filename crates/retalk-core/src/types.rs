@@ -131,6 +131,7 @@ pub enum RelationshipRole {
     Vendor,
     Colleague,
     Custom(String),
+    Named(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -155,7 +156,12 @@ pub struct ProviderConfig {
     /// Zero disables the total request timeout.
     pub timeout_ms: u64,
     pub stream: bool,
-    pub supports_vision: bool,
+    /// Only a successful on/off probe in settings creates a verified choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::llm::Thinking>,
+    // Older standalone profiles included this key. Never persist or use it.
+    #[serde(default, rename = "supports_vision", skip_serializing)]
+    pub _legacy_vision: Option<serde::de::IgnoredAny>,
     pub custom_headers: BTreeMap<String, String>,
 }
 
@@ -171,7 +177,8 @@ impl Default for ProviderConfig {
             max_tokens: 8192,
             timeout_ms: 120_000,
             stream: true,
-            supports_vision: false,
+            thinking: None,
+            _legacy_vision: None,
             custom_headers: BTreeMap::new(),
         }
     }

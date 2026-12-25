@@ -47,7 +47,7 @@ impl Grabs {
             (Binding { code: map.code(b'r'.into())?, modifiers: CONTROL }, PlatformEvent::PreviewRegenerate),
         ];
         let grabs = Self { conn, root, trigger, preview, enabled: false };
-        grabs.change(&[trigger], true)?;
+        grabs.change(&[trigger], true).map_err(|_| "无法注册快捷键，可能已被其他应用占用")?;
         Ok(grabs)
     }
 

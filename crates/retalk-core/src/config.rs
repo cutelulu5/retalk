@@ -5,6 +5,8 @@ mod secrets;
 #[cfg(test)]
 mod tests;
 pub use crate::types::ProviderConfig;
+#[cfg(windows)]
+pub use secrets::store_windows_secret;
 pub use secrets::{read_local_secret, store_local_secret, ApiKey};
 
 use crate::{llm::normalize_base_url, RelationshipRole};
@@ -29,6 +31,10 @@ pub enum ConfigError {
     // A TOML decoder's Display can quote the whole offending line, possibly a key.
     #[error("config.toml 格式不正确，请检查配置项名称和类型")]
     InvalidToml,
+    #[error("请检查回复身份，每项回复风格最多 2000 字")]
+    InvalidStyle,
+    #[error("聊天账号分组应为 1 到 40 个字符，请勿输入换行或控制字符")]
+    InvalidProfileAccount,
     #[error("角色记忆文件格式不正确")]
     InvalidRoles,
     #[error(
@@ -54,13 +60,58 @@ pub enum ConfigError {
     #[error("密钥环境变量不存在、为空或包含非法字符")]
     InvalidEnvKey,
     #[error(
-        "无法读取系统密钥环。请安装 keyring 或 Linux secret-tool、解锁凭据库并检查 retalk 账户，或使用 env:// 引用"
+        "无法读取系统凭据。请解锁凭据库并确认账户，或重新填写密钥或 env:// 引用"
     )]
     KeyringUnavailable,
     #[error("secrets.toml 格式不正确，请检查本机私有凭据文件")]
     InvalidSecrets,
     #[error("本机私有凭据缺失或无效，请重新填写 API Key 并保存")]
     LocalKeyUnavailable,
+}
+
+// Old settings and profile snapshots contain a boolean or null. Discard it on
+// read so it cannot affect equality, style selection or future saves.
+pub(crate) fn ignore_period<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    Option::<bool>::deserialize(d).map(drop)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleStyle {
+    pub text: String,
+    #[serde(rename = "omit_period", skip_serializing, deserialize_with = "ignore_period")]
+    pub _legacy_period: (),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplyStyles {
+    pub general: String,
+    pub roles: BTreeMap<String, RoleStyle>,
+    #[serde(rename = "omit_period", skip_serializing, deserialize_with = "ignore_period")]
+    pub _legacy_period: (),
+}
+
+impl ReplyStyles {
+    pub fn key(role: &RelationshipRole) -> String {
+        match role {
+            RelationshipRole::Auto => "Auto".into(),
+            RelationshipRole::Client => "Client".into(),
+            RelationshipRole::Leader => "Leader".into(),
+            RelationshipRole::Vendor => "Vendor".into(),
+            RelationshipRole::Colleague => "Colleague".into(),
+            RelationshipRole::Named(id) => format!("Named:{id}"),
+            RelationshipRole::Custom(_) => "Custom".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub id: String,
+    pub name: String,
+    pub style: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +122,10 @@ pub struct AppConfig {
     pub active_provider_id: String,
     pub providers: Vec<ProviderConfig>,
     pub default_role: RelationshipRole,
+    pub identities: Vec<Identity>,
+    pub styles: ReplyStyles,
+    pub profiles: crate::profiles::ProfileSettings,
+    pub input_chars: usize,
     pub hotkeys: HotkeyConfig,
     pub privacy: PrivacyConfig,
 }
@@ -83,6 +138,10 @@ impl Default for AppConfig {
             active_provider_id: local.id.clone(),
             providers: vec![local],
             default_role: RelationshipRole::Auto,
+            identities: Vec::new(),
+            styles: ReplyStyles::default(),
+            profiles: Default::default(),
+            input_chars: 0,
             hotkeys: HotkeyConfig::default(),
             privacy: PrivacyConfig::default(),
         }
@@ -190,6 +249,20 @@ impl ProviderConfig {
 }
 
 impl AppConfig {
+    pub fn has_role(&self, role: &RelationshipRole) -> bool {
+        !matches!(role, RelationshipRole::Named(id) if !self.identities.iter().any(|i| &i.id == id))
+    }
+
+    pub fn prompt_role(&self, role: &RelationshipRole) -> RelationshipRole {
+        if let RelationshipRole::Named(id) = role {
+            return self.identities.iter().find(|i| &i.id == id)
+                .map(|i| RelationshipRole::Custom(format!("身份：{}\n回复风格：{}", i.name, i.style)))
+                .unwrap_or_default();
+        }
+        role.clone()
+    }
+
+
     pub fn path() -> Result<PathBuf, ConfigError> {
         Ok(config_dir()?.join("config.toml"))
     }
@@ -203,6 +276,23 @@ impl AppConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.active_provider()?;
+        if !self.profiles.valid_account() { return Err(ConfigError::InvalidProfileAccount); }
+        let mut keys = HashSet::new();
+        let mut names = HashSet::new();
+        if !self.has_role(&self.default_role) || self.identities.iter().any(|i| {
+            i.id.is_empty() || !keys.insert(&i.id) || !names.insert(i.name.trim())
+                || i.name.trim().is_empty() || i.name.chars().count() > 24
+                || i.style.trim().is_empty() || i.style.chars().count() > 2000
+        }) {
+            return Err(ConfigError::InvalidRoles);
+        }
+        if self.styles.general.chars().count() > 2000 || self.styles.roles.iter().any(|(key, value)| {
+            value.text.chars().count() > 2000 ||
+                !(matches!(key.as_str(), "Auto" | "Client" | "Leader" | "Vendor" | "Colleague" | "Custom")
+                    || self.identities.iter().any(|i| Some(i.id.as_str()) == key.strip_prefix("Named:")))
+        }) {
+            return Err(ConfigError::InvalidStyle);
+        }
         let mut ids = HashSet::new();
         for provider in &self.providers {
             if !ids.insert(&provider.id) {

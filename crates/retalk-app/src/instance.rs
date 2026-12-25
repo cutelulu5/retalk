@@ -24,7 +24,7 @@ pub(super) struct Instance {
 }
 
 impl Instance {
-    pub(super) fn start(requests: watch::Sender<()>) -> io::Result<Option<Self>> {
+    pub(super) fn start(requests: watch::Sender<crate::DesktopRequest>) -> io::Result<Option<Self>> {
         // Ask the kernel for our effective uid without trusting $USER/$UID.
         let uid = tokio::net::UnixStream::pair()?.0.peer_cred()?.uid();
         let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
@@ -32,7 +32,7 @@ impl Instance {
         Self::bind(&path, uid, requests)
     }
 
-    fn bind(path: &Path, uid: u32, requests: watch::Sender<()>) -> io::Result<Option<Self>> {
+    fn bind(path: &Path, uid: u32, requests: watch::Sender<crate::DesktopRequest>) -> io::Result<Option<Self>> {
         // Binding first makes two simultaneous launches compete for one name.
         for _ in 0..3 {
             let listener = match UnixListener::bind(path) {
@@ -86,14 +86,14 @@ fn forward_or_recover(
     }
 }
 
-async fn handle_request(stream: impl AsyncRead + Unpin, requests: &watch::Sender<()>) {
+async fn handle_request(stream: impl AsyncRead + Unpin, requests: &watch::Sender<crate::DesktopRequest>) {
     // One short command per connection. Bound both its length and duration.
     let mut message = Vec::new();
     let mut input = stream.take(10);
     if matches!(timeout(Duration::from_secs(1), input.read_to_end(&mut message)).await, Ok(Ok(_)))
         && (message == SETTINGS || message == b"settings\n")
     {
-        requests.send_replace(());
+        requests.send_replace(crate::DesktopRequest::Settings);
     }
 }
 
@@ -184,7 +184,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let uid = dir.path().metadata().unwrap().uid();
         let path = dir.path().join("retalk.sock");
-        let (tx, mut requests) = watch::channel(());
+        let (tx, mut requests) = watch::channel(crate::DesktopRequest::Settings);
         match UnixListener::bind(&path) {
             Ok(stale) => drop(stale),
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -260,7 +260,7 @@ mod tests {
             AppConfig::default(),
             dir.path().join("roles.json"),
         ).unwrap();
-        let (tx, mut requests) = watch::channel(());
+        let (tx, mut requests) = watch::channel(crate::DesktopRequest::Settings);
         for message in ["", "unknown", "settings-extra"] {
             handle_request(message.as_bytes(), &tx).await;
             assert!(!requests.has_changed().unwrap());

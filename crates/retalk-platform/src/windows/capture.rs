@@ -10,7 +10,7 @@ use ::windows::{
             DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
         },
         Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
-        UI::WindowsAndMessaging::PW_RENDERFULLCONTENT,
+        UI::WindowsAndMessaging::{GetForegroundWindow, IsHungAppWindow, PW_RENDERFULLCONTENT},
     },
 };
 use std::mem::size_of;
@@ -50,6 +50,14 @@ pub(super) fn capture(hwnd: HWND) -> PlatformResult<RgbaImage> {
     }
     let len = (width as usize).checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4)).ok_or("capture too large")?;
+    if len > 512 * 1024 * 1024 {
+        return Err("活动窗口过大，请缩小后重试".into());
+    }
+    // SAFETY: Query only the window supplied by the caller. PrintWindow is
+    // synchronous, so do not start it on an already unresponsive process.
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return Err("当前窗口未响应，请稍后重试".into());
+    }
     let mut bytes = Vec::<u8>::new();
     bytes.try_reserve_exact(len)?;
     bytes.resize(len, 0);
@@ -73,24 +81,6 @@ pub(super) fn capture(hwnd: HWND) -> PlatformResult<RgbaImage> {
         return Err(Error::from_thread().into());
     }
     let bitmap = Bitmap(handle);
-    // SAFETY: Select our compatible bitmap into one private memory DC only.
-    let previous = unsafe { SelectObject(memory.0, HGDIOBJ(bitmap.0.0)) };
-    if previous.0.is_null() || previous.0 as isize == -1 {
-        return Err(Error::from_thread().into());
-    }
-    // SAFETY: Both DCs and the selected bitmap are live and cover the requested
-    // dimensions. Deselect the bitmap before checking the draw result or reading it.
-    let draw = unsafe {
-        let printed = PrintWindow(hwnd, memory.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
-        let result = if printed.as_bool() {
-            Ok(())
-        } else {
-            BitBlt(memory.0, 0, 0, width, height, Some(source.1), 0, 0, SRCCOPY)
-        };
-        SelectObject(memory.0, previous);
-        result
-    };
-    draw?;
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -103,16 +93,45 @@ pub(super) fn capture(hwnd: HWND) -> PlatformResult<RgbaImage> {
         },
         ..Default::default()
     };
-    // SAFETY: A 32-bpp row has no extra alignment padding. bytes owns exactly
-    // height * width * 4 initialized bytes. The bitmap is no longer selected.
-    let rows = unsafe {
-        GetDIBits(
-            memory.0, bitmap.0, 0, height as u32, Some(bytes.as_mut_ptr().cast()),
-            &mut info, DIB_RGB_COLORS,
-        )
-    };
-    if rows != height {
-        return Err("GetDIBits returned incomplete window pixels".into());
+    // Some composited windows report success yet paint an all-black or
+    // all-white bitmap. In that case retry using this same window's DC.
+    // Never capture the desktop or a new foreground window.
+    for print in [true, false] {
+        // SAFETY: The selected bitmap and both DCs remain live. Deselect it
+        // even on failure before reading pixels with GetDIBits.
+        unsafe {
+            if GetForegroundWindow() != hwnd {
+                return Err("当前窗口已切换，请重新触发".into());
+            }
+            let previous = SelectObject(memory.0, HGDIOBJ(bitmap.0.0));
+            if previous.0.is_null() || previous.0 as isize == -1 {
+                return Err(Error::from_thread().into());
+            }
+            let painted = if print {
+                PrintWindow(hwnd, memory.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            } else {
+                BitBlt(memory.0, 0, 0, width, height, Some(source.1), 0, 0, SRCCOPY).is_ok()
+            };
+            SelectObject(memory.0, previous);
+            if !painted {
+                if print { continue; }
+                return Err("无法读取当前窗口画面".into());
+            }
+            // A 32-bpp row has no extra padding. bytes owns height * width * 4 bytes.
+            let rows = GetDIBits(
+                memory.0, bitmap.0, 0, height as u32, Some(bytes.as_mut_ptr().cast()),
+                &mut info, DIB_RGB_COLORS,
+            );
+            if rows != height {
+                return Err("无法获取完整窗口画面".into());
+            }
+        }
+        if bytes.as_chunks::<4>().0.iter().any(|p| p[..3] != bytes[..3]) {
+            break;
+        }
+        if !print {
+            return Err("未获取到可识别的窗口画面，请检查应用是否允许截图".into());
+        }
     }
 
     // PrintWindow includes invisible resize borders. Crop in place to match
@@ -130,7 +149,7 @@ pub(super) fn capture(hwnd: HWND) -> PlatformResult<RgbaImage> {
         bytes.copy_within(start..start + row_bytes, (y - top) * row_bytes);
     }
     bytes.truncate((bottom - top) * row_bytes);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }

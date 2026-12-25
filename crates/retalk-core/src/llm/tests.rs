@@ -136,6 +136,39 @@ async fn openai_preset_uses_completion_budget_only_on_the_official_endpoint() {
 }
 
 #[tokio::test]
+async fn thinking_uses_one_verified_switch_for_streaming_and_json() {
+    for stream in [false, true] {
+        for url in ["http://192.168.1.2:8006/v1", "http://localhost:8000/v1", "http://[::1]:8000/v1"] {
+            let provider = ProviderConfig {
+                base_url: url.into(), model: "custom-model".into(), stream, ..Default::default()
+            };
+            let client = OpenAiClient::new(&provider).await.unwrap();
+            let body = |client: &OpenAiClient| {
+                let req = client.chat_request(&prompt()).unwrap().build().unwrap();
+                serde_json::from_slice::<serde_json::Value>(req.body().unwrap().as_bytes().unwrap()).unwrap()
+            };
+            assert_eq!(body(&client)["chat_template_kwargs"]["enable_thinking"], false);
+            assert!(client.optional_off);
+            for enabled in [false, true] {
+                for api in [ThinkingApi::Template, ThinkingApi::Thinking, ThinkingApi::Effort] {
+                    let configured = client.clone().with_thinking(Thinking { api, enabled });
+                    assert!(!configured.optional_off);
+                    let payload = body(&configured);
+                    assert_eq!(payload["stream"], stream);
+                    let fields = ["chat_template_kwargs", "thinking", "reasoning_effort"];
+                    assert_eq!(fields.iter().filter(|k| payload.get(**k).is_some()).count(), 1);
+                    match api {
+                        ThinkingApi::Template => assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], enabled),
+                        ThinkingApi::Thinking => assert_eq!(payload["thinking"]["type"], if enabled { "enabled" } else { "disabled" }),
+                        ThinkingApi::Effort => assert_eq!(payload["reasoning_effort"], if enabled { "medium" } else { "none" }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn list_decoder_handles_models_status_and_bad_payloads() {
     let ok = http::Response::new(
         r#"{"data":[{"id":"one"},{"id":"two","owned_by":"local"}]}"#,

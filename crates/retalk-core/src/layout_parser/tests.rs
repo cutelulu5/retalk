@@ -222,6 +222,7 @@ fn mail_process_and_browser_detection() {
         assert!(is_email_window("chrome", title));
     }
     assert!(!is_email_window("微信", "Mailroom Team"));
+    assert!(!is_email_window("Weixin.exe", "企业邮箱维护群"));
     assert!(!is_email_window("chrome", "会议 - Meet"));
 }
 

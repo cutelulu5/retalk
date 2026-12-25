@@ -100,7 +100,7 @@ impl Registration {
             HotkeyKey::Digit(n @ 0..=9) => u32::from(b'0' + n),
             HotkeyKey::Space => u32::from(VK_SPACE.0),
             HotkeyKey::Function(n @ 1..=12) => u32::from(VK_F1.0) + u32::from(n - 1),
-            _ => return Err("invalid trigger key".into()),
+            _ => return Err("触发快捷键无效".into()),
         };
         let mut modifiers = MOD_NOREPEAT;
         for (enabled, mask) in [
@@ -123,7 +123,8 @@ impl Registration {
         // SAFETY: A null HWND binds this ID to the owning message-loop thread.
         unsafe {
             if enabled {
-                RegisterHotKey(None, HOTKEY_ID, self.modifiers, self.vk)?;
+                RegisterHotKey(None, HOTKEY_ID, self.modifiers, self.vk)
+                    .map_err(|e| format!("无法注册快捷键，可能已被系统或其他应用占用（{e}）"))?;
             } else {
                 UnregisterHotKey(None, HOTKEY_ID)?;
             }

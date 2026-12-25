@@ -4,16 +4,15 @@ use crate::PlatformResult;
 use ::windows::{
     core::{w, Error, PCWSTR},
     Win32::{
-        Foundation::{GetLastError, SetLastError, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND},
+        Foundation::{
+            GetLastError, SetLastError, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
+        },
         Graphics::Gdi::{CopyEnhMetaFileW, HENHMETAFILE},
         System::{
-            Com::{
-                STGMEDIUM, STGMEDIUM_0, TYMED_ENHMF, TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT,
-            },
+            Com::{STGMEDIUM, STGMEDIUM_0, TYMED_ENHMF, TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT},
             DataExchange::{
                 CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-                GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-                SetClipboardData,
+                GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
             Ole::{
@@ -22,12 +21,22 @@ use ::windows::{
                 CF_UNICODETEXT, CLIPBOARD_FORMAT,
             },
         },
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, MsgWaitForMultipleObjectsEx, PeekMessageW, HWND_MESSAGE, MSG,
+                MWMO_INPUTAVAILABLE, PM_NOREMOVE, QS_SENDMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_RENDERFORMAT,
+            },
         },
     },
 };
-use std::{mem::ManuallyDrop, thread, time::Duration};
+use std::{
+    cell::Cell,
+    mem::ManuallyDrop,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub(super) fn sequence() -> u32 {
     // SAFETY: This function only reads a counter for the current window station.
@@ -38,24 +47,97 @@ pub(super) fn sequence() -> u32 {
 /// A private message-only STATIC window never receives focus.
 pub(super) struct Clipboard(HWND);
 
+// Keep the reply available until a reader actually requests it. A fixed
+// delay after SendInput can paste the user's previous clipboard into a
+// busy editor. Win32 dispatches WM_RENDERFORMAT on the owner's thread.
+enum Render {
+    Idle,
+    Pending(HWND, Entry),
+    Delivered(bool),
+}
+
+thread_local! {
+    static RENDER: Cell<Render> = const { Cell::new(Render::Idle) };
+}
+
+unsafe extern "system" fn render(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_RENDERFORMAT && w.0 == usize::from(CF_UNICODETEXT.0) {
+        RENDER.with(|slot| {
+            let next = match slot.replace(Render::Idle) {
+                // The requester already has the clipboard open.
+                Render::Pending(owner, entry) if owner == hwnd => Render::Delivered(entry.publish().is_ok()),
+                other => other,
+            };
+            slot.set(next);
+        });
+        return LRESULT(0);
+    }
+    // SAFETY: Forward the original arguments of the window subclass callback.
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
 impl Clipboard {
     pub fn new() -> PlatformResult<Self> {
-        // SAFETY: STATIC is a system class. No user-data pointer or custom
-        // procedure is passed. HWND_MESSAGE keeps this window invisible.
+        // SAFETY: STATIC is a system class. No user-data pointer is passed.
+        // HWND_MESSAGE keeps this window invisible.
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WINDOW_STYLE(0),
-                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None,
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
             )?
         };
-        Ok(Self(hwnd))
+        let owner = Self(hwnd);
+        // SAFETY: Use a static callback on our own message-only window.
+        // The callback has no borrowed user-data pointer.
+        if !unsafe { SetWindowSubclass(hwnd, Some(render), 1, 0) }.as_bool() {
+            return Err("无法初始化剪贴板窗口".into());
+        }
+        Ok(owner)
+    }
+
+    pub fn wait_for_read(&self) -> PlatformResult<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: PeekMessage dispatches synchronous sent messages on
+            // this thread. Do not remove posted messages or poll other windows.
+            unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, Some(self.0), WM_RENDERFORMAT, WM_RENDERFORMAT, PM_NOREMOVE);
+            }
+            let result = RENDER.with(|slot| match slot.replace(Render::Idle) {
+                Render::Delivered(ok) => Some(ok),
+                other => {
+                    slot.set(other);
+                    None
+                }
+            });
+            match result {
+                Some(true) => return Ok(()),
+                Some(false) => return Err("无法提供粘贴文字，请重新触发".into()),
+                None if !self.is_owner() => return Err("剪贴板已变化，请重新触发".into()),
+                None if Instant::now() >= deadline => return Err("输入框未读取回复，请核对粘贴的内容".into()),
+                _ => (),
+            }
+            // SAFETY: No object handles, only wait for incoming synchronous messages.
+            unsafe { MsgWaitForMultipleObjectsEx(None, 40, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) };
+        }
     }
 
     pub fn open(&self) -> PlatformResult<Open<'_>> {
         for attempt in 0..=20 {
             // SAFETY: self owns the live HWND for the returned guard's lifetime.
             match unsafe { OpenClipboard(Some(self.0)) } {
-                Ok(()) => return Ok(Open { _owner: self }),
+                Ok(()) => return Ok(Open { owner: self }),
                 Err(error) if attempt == 20 => return Err(error.into()),
                 Err(_) => thread::sleep(Duration::from_millis(5)),
             }
@@ -63,9 +145,12 @@ impl Clipboard {
         unreachable!()
     }
 
-    pub fn restore(&self, backup: Snapshot, expected: u32) -> PlatformResult<()> {
+    pub fn restore(&self, backup: Snapshot, expected: u32, pasted: bool) -> PlatformResult<()> {
         let mut open = self.open()?;
-        if expected == sequence() {
+        // Rendering can change the sequence. While we hold the clipboard
+        // open, our private HWND still being the owner is the stronger test.
+        let unchanged = if pasted { self.is_owner() } else { expected == sequence() };
+        if unchanged {
             open.replace(backup)?;
         }
         Ok(())
@@ -80,12 +165,16 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         // SAFETY: Destroy the owned message window on its creating thread.
-        let _ = unsafe { DestroyWindow(self.0) };
+        unsafe {
+            let _ = RemoveWindowSubclass(self.0, Some(render), 1);
+            let _ = DestroyWindow(self.0);
+        }
+        RENDER.with(|slot| slot.set(Render::Idle));
     }
 }
 
 pub(super) struct Open<'a> {
-    _owner: &'a Clipboard,
+    owner: &'a Clipboard,
 }
 
 impl Drop for Open<'_> {
@@ -240,9 +329,18 @@ impl Open<'_> {
         let entry = Entry::unicode(text)?;
         // SAFETY: The current thread holds the clipboard open with a live HWND.
         unsafe { EmptyClipboard()? };
-        if let Err(error) = entry.publish() {
+        RENDER.with(|slot| slot.set(Render::Pending(self.owner.0, entry)));
+        let format = u32::from(CF_UNICODETEXT.0);
+        // SAFETY: NULL advertises delayed rendering. SetClipboardData may
+        // return NULL even on success here, so check the advertised format.
+        let available = unsafe {
+            let _ = SetClipboardData(format, None);
+            IsClipboardFormatAvailable(format)
+        };
+        if let Err(error) = available {
+            RENDER.with(|slot| slot.set(Render::Idle));
             self.replace(Snapshot(std::mem::take(&mut backup.0)))?;
-            return Err(error);
+            return Err(error.into());
         }
         Ok(())
     }

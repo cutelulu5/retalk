@@ -8,6 +8,9 @@ static MAIL_TITLE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn is_email_window(app_name: &str, title: &str) -> bool {
+    // A group title can contain “邮件” or “邮箱”. Never let it bypass
+    // messenger panel masking on a known chat client.
+    if super::ChatArea::known_messenger(app_name) { return false; }
     let process = app_name
         .rsplit(['/', '\\'])
         .next()

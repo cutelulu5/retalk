@@ -2,6 +2,7 @@
 
 mod sse;
 mod think;
+mod thinking;
 #[cfg(feature = "test-transport")]
 #[doc(hidden)]
 pub mod test_transport;
@@ -9,6 +10,7 @@ pub mod test_transport;
 mod tests;
 
 pub use think::ThinkFilter;
+pub use thinking::{Thinking, ThinkingApi};
 pub use tokio_util::sync::CancellationToken;
 
 use crate::{config::ConfigError, prompt::Prompt, ProviderConfig};
@@ -102,9 +104,18 @@ pub struct OpenAiClient {
     temperature: f32,
     max_tokens: u32,
     stream: bool,
+    thinking: Option<Thinking>,
+    optional_off: bool,
+    timeout: Option<Duration>,
 }
 
 impl OpenAiClient {
+    pub fn with_thinking(mut self, choice: Thinking) -> Self {
+        self.thinking = Some(choice);
+        self.optional_off = false;
+        self
+    }
+
     pub async fn new(provider: &ProviderConfig) -> Result<Self, LlmError> {
         provider.validate()?;
         let key = provider.resolve_api_key().await?;
@@ -140,18 +151,24 @@ impl OpenAiClient {
         }
         // A redirect could forward conversation text or private headers.
         let mut builder = Client::builder().redirect(Policy::none());
-        if provider.timeout_ms != 0 {
-            builder = builder.timeout(Duration::from_millis(provider.timeout_ms));
+        let base = normalize_base_url(&provider.base_url)?;
+        let timeout = (provider.timeout_ms != 0).then(|| Duration::from_millis(provider.timeout_ms));
+        if let Some(duration) = timeout {
+            builder = builder.timeout(duration);
         }
         let http = builder.build()?;
+        let api = ThinkingApi::default_off(&base, &provider.model);
         Ok(Self {
             http,
             headers,
-            base: normalize_base_url(&provider.base_url)?,
+            base,
             model: provider.model.clone(),
             temperature: provider.temperature,
             max_tokens: provider.max_tokens,
             stream: provider.stream,
+            thinking: provider.thinking.or_else(|| api.map(|api| Thinking { api, enabled: false })),
+            optional_off: provider.thinking.is_none() && api.is_some(),
+            timeout,
         })
     }
 
@@ -167,7 +184,15 @@ impl OpenAiClient {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
-        Self::decode_models(self.models_request().send().await?).await
+        Self::decode_models(self.send(self.models_request()).await?).await
+    }
+
+    async fn send(&self, request: RequestBuilder) -> reqwest::Result<Response> {
+        #[cfg(feature = "test-transport")]
+        if self.base.as_str() == test_transport::BASE_URL {
+            return test_transport::send(request).await;
+        }
+        request.send().await
     }
 
     fn models_request(&self) -> RequestBuilder {
@@ -203,17 +228,40 @@ impl OpenAiClient {
             return Err(LlmError::Cancelled);
         }
         let request = self.chat_request(prompt)?;
-        #[cfg(feature = "test-transport")]
-        if self.base.as_str() == test_transport::BASE_URL {
-            return self.receive_chat(test_transport::send(request), cancel, on_delta).await;
+        let pending = async {
+            let response = self.send(request).await?;
+            if self.optional_off && rejects_options(response.status()) {
+                // Only retry an unverified default. Never silently change an
+                // explicit choice, including a verified "off".
+                drop(response);
+                return self.send(self.request_with(prompt, None)).await;
+            }
+            Ok(response)
+        };
+        let reply = self.receive_chat(pending, cancel, on_delta);
+        // The optional compatibility retry shares the original time budget.
+        match self.timeout {
+            Some(limit) => tokio::time::timeout(limit, reply).await.map_err(|_| LlmError::Timeout)?,
+            None => reply.await,
         }
-        self.receive_chat(request.send(), cancel, on_delta).await
     }
 
     fn chat_request(&self, prompt: &Prompt) -> Result<RequestBuilder, LlmError> {
         if self.model.trim().is_empty() {
             return Err(LlmError::MissingModel);
         }
+        Ok(self.request_with(prompt, self.thinking))
+    }
+
+    fn budget_field(&self) -> &'static str {
+        if self.base.host_str() == Some("api.openai.com") && self.thinking.is_some() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+    }
+
+    fn request_with(&self, prompt: &Prompt, thinking: Option<Thinking>) -> RequestBuilder {
         let mut body = serde_json::json!({
             "model": self.model,
             "temperature": self.temperature,
@@ -223,29 +271,25 @@ impl OpenAiClient {
                 { "role": "user", "content": prompt.user },
             ]
         });
-        let budget = match (self.base.host_str(), self.model.as_str()) {
-            (Some("api.openai.com"), OPENAI_PRESET_MODEL) => {
-                body["reasoning_effort"] = "none".into();
-                "max_completion_tokens"
-            }
-            (Some("api.deepseek.com"), "deepseek-flash") => {
-                body["thinking"] = serde_json::json!({"type": "disabled"});
-                "max_tokens"
-            }
-            _ => "max_tokens",
-        };
-        if self.max_tokens != 0 {
-            body[budget] = self.max_tokens.into();
+        if let Some(choice) = thinking {
+            choice.api.apply(&mut body, choice.enabled);
         }
-        let accept = if self.stream {
+        if self.max_tokens != 0 {
+            body[self.budget_field()] = self.max_tokens.into();
+        }
+        self.post_chat(&body, self.stream)
+    }
+
+    fn post_chat(&self, body: &serde_json::Value, stream: bool) -> RequestBuilder {
+        let accept = if stream {
             "text/event-stream"
         } else {
             "application/json"
         };
-        Ok(self.http.post(self.endpoint(&["chat", "completions"]))
+        self.http.post(self.endpoint(&["chat", "completions"]))
             .headers(self.headers.clone())
             .header(ACCEPT, accept)
-            .json(&body))
+            .json(body)
     }
 
     async fn receive_chat(
@@ -258,7 +302,11 @@ impl OpenAiClient {
             biased;
             _ = cancel.cancelled() => Err(LlmError::Cancelled),
             result = async {
-                self.decode_chat(check_status(pending.await?)?, cancel, &mut on_delta).await
+                let response = pending.await?;
+                if self.thinking.is_some_and(|t| t.enabled) && rejects_options(response.status()) {
+                    return Err(LlmError::Http(response.status(), "请检查请求设置，或在「生成偏好」重新检测深度思考"));
+                }
+                self.decode_chat(check_status(response)?, cancel, &mut on_delta).await
             } => result,
         }
     }
@@ -298,6 +346,10 @@ impl OpenAiClient {
         }
         Ok(reply.text)
     }
+}
+
+fn rejects_options(status: StatusCode) -> bool {
+    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 fn check_status(response: Response) -> Result<Response, LlmError> {
